@@ -663,9 +663,20 @@ __device__ __forceinline__ float ue4m3_to_f32_half(uint8_t x) {
     // The same value as ldexpf(1 + man/8, exp - 7) * 0.5 (ldexpf(man, -9) * 0.5 for exp 0), built from its bits: every
     // such value is exact in FP32, so this is equal for all 256 inputs - without the ldexpf and the branches it cost
     // in the decode experts' inner loop.  Normal: 2^(exp-8) * (1 + man/8) = exponent field exp + 119, mantissa man<<20.
-    if (x == 0 || x == 0x7F || x == 0xFF) return 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    // The seven magnitude bits already contain the adjacent FP32 exponent/mantissa fields.
+    // Keep the exp=0 and both NaN encodings exact; avoid splitting and reassembling those fields on Volta.
+    const uint32_t u = x & 0x7Fu;
+    const float normal = __uint_as_float(0x3B800000u + (u << 20));
+    return u == 0x7Fu ? 0.0f : u < 8u ? (float) u * 0.0009765625f : normal;
+#else
     const uint32_t exp = (x >> 3) & 0xF, man = x & 0x7;
-    return exp == 0 ? (float) man * 0.0009765625f : __uint_as_float(((exp + 119u) << 23) | (man << 20));
+    const float normal = __uint_as_float(((exp + 119u) << 23) | (man << 20));
+    const float sub = (float) man * 0.0009765625f;
+    const float sel = (exp == 0) ? sub : normal;
+    const bool is_nan = (exp == 0xF) & (man == 0x7);
+    return is_nan ? 0.0f : sel;
+#endif
 }
 
 // One call = two sub-blocks (32 values); `bq8_1` is the block's first q8_1 block (two per 64 values).
@@ -673,18 +684,19 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
                                                     const int& kbx, const int& iqs) {
     const block_nvfp4* bq4 = (const block_nvfp4*) vbq + kbx;
     float sum = 0.0f;
+    const block_q8_1* bq8 = bq8_1 + (iqs >> 2);           // iqs>>2 == (iqs0>>1)>>1 for both i
+    const float act_scale = __low2float(bq8->ds);          // hoisted: identical in both iterations
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
-        const int2 v0 = get_int_from_table_16(ld_i32_b2_or_b4(bq4->qs, iqs0), kvalues_fp4);
-        const int2 v1 = get_int_from_table_16(ld_i32_b2_or_b4(bq4->qs, iqs1), kvalues_fp4);
-        const block_q8_1* bq8 = bq8_1 + (is >> 1);
+        const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_fp4);
+        const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_fp4);
         const int i8 = (is & 1) << 2;
         int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
         sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
-        sum += ue4m3_to_f32_half(bq4->d[is]) * __low2float(bq8->ds) * (float) sumi;
+        sum += ue4m3_to_f32_half(bq4->d[is]) * act_scale * (float) sumi;
     }
     return sum;
 }
@@ -1623,8 +1635,8 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
-            r.v0[i] = get_int_from_table_16(ld_i32_b2_or_b4(bq4->qs, iqs0), kvalues_fp4);
-            r.v1[i] = get_int_from_table_16(ld_i32_b2_or_b4(bq4->qs, iqs1), kvalues_fp4);
+            r.v0[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_fp4);
+            r.v1[i] = get_int_from_table_16(get_int_b4(bq4->qs, iqs1), kvalues_fp4);
             r.sc[i] = ue4m3_to_f32_half(bq4->d[is]);
         }
         return r;

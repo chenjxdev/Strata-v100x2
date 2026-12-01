@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <atomic>
 
 namespace strata::kernels {
 namespace {
@@ -37,6 +39,382 @@ __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
+}
+
+// Optional V100 draft path, adapted from Lapilli's wide INT8 attention.  The normal
+// chunk kernels remain the default.  This path changes arithmetic order, so it is
+// deliberately selected only by STRATA_QSA_DRAFT_WIDE=1.
+constexpr int DRAFT_TILE = 64;
+constexpr int DRAFT_MAX_CELLS = 256;
+constexpr int DRAFT_ROW_BYTES = HD + 16;
+constexpr int DRAFT_THREADS = 256;
+
+__device__ __forceinline__ uint32_t qsa_draft_pack_h2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// m16n8k16 fragment mapping.  Volta has no m16n8k16 instruction, so keep the
+// same fragment contract and evaluate it with the shuffle-based Volta equivalent.
+__device__ __forceinline__ void qsa_draft_mma(float* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = lane >> 2;
+    const unsigned col = lane & 3u;
+    const uint32_t b[2] = {b0, b1};
+    float out[4] = {d[0], d[1], d[2], d[3]};
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        const unsigned as = row * 4u + (unsigned) step;
+        const uint32_t a0 = __shfl_sync(0xffffffffu, a[0], as);
+        const uint32_t a1 = __shfl_sync(0xffffffffu, a[1], as);
+        const uint32_t a2 = __shfl_sync(0xffffffffu, a[2], as);
+        const uint32_t a3 = __shfl_sync(0xffffffffu, a[3], as);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const unsigned bs = (2u * col + (unsigned) j) * 4u + (unsigned) step;
+            const uint32_t x0 = __shfl_sync(0xffffffffu, b[0], bs);
+            const uint32_t x1 = __shfl_sync(0xffffffffu, b[1], bs);
+            const float b0l = __half2float(__ushort_as_half((unsigned short) x0));
+            const float b0h = __half2float(__ushort_as_half((unsigned short) (x0 >> 16)));
+            const float b1l = __half2float(__ushort_as_half((unsigned short) x1));
+            const float b1h = __half2float(__ushort_as_half((unsigned short) (x1 >> 16)));
+            const float a0l = __half2float(__ushort_as_half((unsigned short) a0));
+            const float a0h = __half2float(__ushort_as_half((unsigned short) (a0 >> 16)));
+            const float a1l = __half2float(__ushort_as_half((unsigned short) a1));
+            const float a1h = __half2float(__ushort_as_half((unsigned short) (a1 >> 16)));
+            const float a2l = __half2float(__ushort_as_half((unsigned short) a2));
+            const float a2h = __half2float(__ushort_as_half((unsigned short) (a2 >> 16)));
+            const float a3l = __half2float(__ushort_as_half((unsigned short) a3));
+            const float a3h = __half2float(__ushort_as_half((unsigned short) (a3 >> 16)));
+            out[j] += a0l * b0l + a0h * b0h + a2l * b1l + a2h * b1h;
+            out[2 + j] += a1l * b0l + a1h * b0h + a3l * b1l + a3h * b1h;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) d[i] = out[i];
+#endif
+}
+
+__device__ __forceinline__ void qsa_draft_copy16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(s), "l"(gmem) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
+}
+
+__device__ __forceinline__ void qsa_draft_copy8(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(s), "l"(gmem) : "memory");
+#else
+    *reinterpret_cast<uint2*>(smem) = *reinterpret_cast<const uint2*>(gmem);
+#endif
+}
+
+__device__ __forceinline__ void qsa_draft_copy_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+template <int N> __device__ __forceinline__ void qsa_draft_copy_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+#else
+    (void) N;
+#endif
+}
+
+struct QsaDraftSmem {
+    alignas(16) unsigned char k[2][DRAFT_TILE][DRAFT_ROW_BYTES];
+    alignas(16) unsigned char v[2][DRAFT_TILE][DRAFT_ROW_BYTES];
+    alignas(16) uint16_t ks[2][DRAFT_TILE][HD / KV_Q8_GROUP];
+    alignas(16) uint16_t vs[2][DRAFT_TILE][HD / KV_Q8_GROUP];
+    alignas(16) float score[16][DRAFT_TILE + 4];
+    alignas(16) __half prob[16][DRAFT_TILE + 8];
+    float alpha[16];
+    int row[DRAFT_MAX_CELLS];
+};
+
+struct QsaDraftArgs {
+    const float* q;
+    QsaAttnPools pools;
+    const int32_t* ids;
+    const int32_t* steps;
+    int n_kv_heads;
+    int page_size;
+    int n_chunks;
+    int cap;
+    long long stride;
+    float scale;
+    float* scratch;
+    float* attn;
+};
+
+__device__ __forceinline__ int qsa_draft_tpc(int n_ids) {
+    const int tiles = (n_ids + DRAFT_TILE - 1) / DRAFT_TILE;
+    return tiles >= 256 ? 4 : tiles >= 96 ? 2 : 1;
+}
+
+__device__ __forceinline__ void qsa_draft_load_tile(const QsaDraftArgs& a, QsaDraftSmem& sm, int tile, int buf, int tid) {
+    const unsigned char* kb = reinterpret_cast<const unsigned char*>(a.pools.k_q);
+    const unsigned char* vb = reinterpret_cast<const unsigned char*>(a.pools.v_q);
+    for (int i = tid; i < DRAFT_TILE * (HD / 16); i += DRAFT_THREADS) {
+        const int c = i / (HD / 16), j = i % (HD / 16);
+        const int r = sm.row[tile * DRAFT_TILE + c];
+        if (r < 0) {
+            *reinterpret_cast<uint4*>(&sm.v[buf][c][j * 16]) = make_uint4(0, 0, 0, 0);
+            continue;
+        }
+        qsa_draft_copy16(&sm.k[buf][c][j * 16], kb + (size_t) r * HD + j * 16);
+        qsa_draft_copy16(&sm.v[buf][c][j * 16], vb + (size_t) r * HD + j * 16);
+    }
+    if (tid < 2 * DRAFT_TILE) {
+        const int c = tid & (DRAFT_TILE - 1);
+        const int r = sm.row[tile * DRAFT_TILE + c];
+        if (r >= 0) {
+            if (tid < DRAFT_TILE)
+                qsa_draft_copy8(&sm.ks[buf][c][0], a.pools.k_scale + (size_t) r * (HD / KV_Q8_GROUP));
+            else
+                qsa_draft_copy8(&sm.vs[buf][c][0], a.pools.v_scale + (size_t) r * (HD / KV_Q8_GROUP));
+        } else if (tid >= DRAFT_TILE) {
+            *reinterpret_cast<uint2*>(&sm.vs[buf][c][0]) = make_uint2(0, 0);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(DRAFT_THREADS) qsa_draft_chunk(QsaDraftArgs a) {
+    extern __shared__ __align__(16) unsigned char raw[];
+    QsaDraftSmem& sm = *reinterpret_cast<QsaDraftSmem*>(raw);
+    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const float* q = a.q + (size_t) kvh * G * HD;
+    const int32_t* ids = a.ids;
+    const int32_t* step = a.steps;
+    float* part_acc = a.scratch;
+    float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
+    float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c4 = lane & 3, g8 = lane >> 2;
+    const int n_ids = __ldg(step + kStepWidth);
+    const int c0 = chunk * (DRAFT_TILE * qsa_draft_tpc(n_ids));
+    const int n_here = min(DRAFT_TILE * qsa_draft_tpc(n_ids), n_ids - c0);
+    if (n_here <= 0) return;
+    const int slot = kvh * a.n_chunks + chunk;
+    for (int i = tid; i < DRAFT_MAX_CELLS; i += DRAFT_THREADS) {
+        int r = -1;
+        if (i < n_here) {
+            const int cell = ids[c0 + i];
+            const long long page = (long long) a.pools.page_table[cell / a.page_size];
+            if (page >= 0) r = (int) ((page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size));
+        }
+        sm.row[i] = r;
+    }
+    for (int i = tid; i < 16 * (DRAFT_TILE + 8); i += DRAFT_THREADS)
+        (&sm.prob[0][0])[i] = __float2half(0.0f);
+    __syncthreads();
+
+    uint32_t qa[HD / 16][4];
+#pragma unroll
+    for (int s = 0; s < HD / 16; ++s) {
+        const int d0 = 16 * s + 2 * c4;
+        const float2 x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
+        const float2 x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
+        float2 x1 = make_float2(0.0f, 0.0f), x3 = x1;
+        if (g8 + 8 < G) {
+            x1 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0);
+            x3 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0 + 8);
+        }
+        qa[s][0] = qsa_draft_pack_h2(x0.x, x0.y); qa[s][1] = qsa_draft_pack_h2(x1.x, x1.y);
+        qa[s][2] = qsa_draft_pack_h2(x2.x, x2.y); qa[s][3] = qsa_draft_pack_h2(x3.x, x3.y);
+    }
+    float out[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i][0] = out[i][1] = out[i][2] = out[i][3] = 0.0f;
+    float m_run[2] = {-FLT_MAX, -FLT_MAX}, l_run[2] = {0.0f, 0.0f};
+    const int ntiles = (n_here + DRAFT_TILE - 1) / DRAFT_TILE;
+    qsa_draft_load_tile(a, sm, 0, 0, tid);
+    qsa_draft_copy_commit();
+    for (int tile = 0; tile < ntiles; ++tile) {
+        const int buf = tile & 1;
+        if (tile + 1 < ntiles) {
+            qsa_draft_load_tile(a, sm, tile + 1, buf ^ 1, tid);
+            qsa_draft_copy_commit();
+            qsa_draft_copy_wait<1>();
+        } else {
+            qsa_draft_copy_wait<0>();
+        }
+        __syncthreads();
+        const int base = tile * DRAFT_TILE;
+        float sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int cell = 8 * warp + g8;
+        const unsigned char* kr = sm.k[buf][cell];
+#pragma unroll
+        for (int s = 0; s < HD / 16; ++s) {
+            const float scale = __half2float(__ushort_as_half(sm.ks[buf][cell][s / 4]));
+            const uint16_t w0 = *reinterpret_cast<const uint16_t*>(kr + 16 * s + 2 * c4);
+            const uint16_t w1 = *reinterpret_cast<const uint16_t*>(kr + 16 * s + 2 * c4 + 8);
+            const uint32_t b0 = qsa_draft_pack_h2((float) (int8_t) (w0 & 0xff) * scale,
+                                                  (float) (int8_t) (w0 >> 8) * scale);
+            const uint32_t b1 = qsa_draft_pack_h2((float) (int8_t) (w1 & 0xff) * scale,
+                                                  (float) (int8_t) (w1 >> 8) * scale);
+            qsa_draft_mma(sc, qa[s], b0, b1);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = g8 + ((e >> 1) << 3), col = 8 * warp + 2 * c4 + (e & 1);
+            if (row < G) sm.score[row][col] = base + col < n_here && sm.row[base + col] >= 0 ? sc[e] * a.scale : -FLT_MAX;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int h = warp + 8 * j;
+            if (h >= G) continue;
+            const float x0 = sm.score[h][lane], x1 = sm.score[h][lane + 32];
+            const bool v0 = base + lane < n_here && sm.row[base + lane] >= 0;
+            const bool v1 = base + lane + 32 < n_here && sm.row[base + lane + 32] >= 0;
+            const float m_new = fmaxf(m_run[j], warp_max(fmaxf(x0, x1)));
+            const float p0 = v0 ? __expf(x0 - m_new) : 0.0f, p1 = v1 ? __expf(x1 - m_new) : 0.0f;
+            const float alpha = __expf(m_run[j] - m_new);
+            l_run[j] = l_run[j] * alpha + warp_sum(p0 + p1);
+            m_run[j] = m_new;
+            sm.prob[h][lane] = __float2half(p0);
+            sm.prob[h][lane + 32] = __float2half(p1);
+            if (lane == 0) sm.alpha[h] = alpha;
+        }
+        __syncthreads();
+        const float alpha_a = sm.alpha[g8], alpha_b = g8 + 8 < G ? sm.alpha[g8 + 8] : 1.0f;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            out[nt][0] *= alpha_a; out[nt][1] *= alpha_a; out[nt][2] *= alpha_b; out[nt][3] *= alpha_b;
+        }
+#pragma unroll
+        for (int ks = 0; ks < DRAFT_TILE / 16; ++ks) {
+            uint32_t pa[4];
+            pa[0] = *reinterpret_cast<const uint32_t*>(&sm.prob[g8][16 * ks + 2 * c4]);
+            pa[1] = *reinterpret_cast<const uint32_t*>(&sm.prob[g8 + 8][16 * ks + 2 * c4]);
+            pa[2] = *reinterpret_cast<const uint32_t*>(&sm.prob[g8][16 * ks + 2 * c4 + 8]);
+            pa[3] = *reinterpret_cast<const uint32_t*>(&sm.prob[g8 + 8][16 * ks + 2 * c4 + 8]);
+            const int ca = 16 * ks + 2 * c4;
+            const float s0 = __half2float(__ushort_as_half(sm.vs[buf][ca][warp >> 1]));
+            const float s1 = __half2float(__ushort_as_half(sm.vs[buf][ca + 1][warp >> 1]));
+            const float s2 = __half2float(__ushort_as_half(sm.vs[buf][ca + 8][warp >> 1]));
+            const float s3 = __half2float(__ushort_as_half(sm.vs[buf][ca + 9][warp >> 1]));
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int dim = 32 * warp + 8 * nt + g8;
+                const float v0 = (float) (int8_t) sm.v[buf][ca][dim] * s0;
+                const float v1 = (float) (int8_t) sm.v[buf][ca + 1][dim] * s1;
+                const float v2 = (float) (int8_t) sm.v[buf][ca + 8][dim] * s2;
+                const float v3 = (float) (int8_t) sm.v[buf][ca + 9][dim] * s3;
+                qsa_draft_mma(out[nt], pa, qsa_draft_pack_h2(v0, v1), qsa_draft_pack_h2(v2, v3));
+            }
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        if (warp < 8) { part_m[slot * G + warp] = m_run[0]; part_l[slot * G + warp] = l_run[0]; }
+        if (warp < 4) { part_m[slot * G + warp + 8] = m_run[1]; part_l[slot * G + warp + 8] = l_run[1]; }
+    }
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int dim = 32 * warp + 8 * nt + 2 * c4;
+        *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8) * HD + dim]) = make_float2(out[nt][0], out[nt][1]);
+        if (g8 + 8 < G)
+            *reinterpret_cast<float2*>(&part_acc[((size_t) slot * G + g8 + 8) * HD + dim]) = make_float2(out[nt][2], out[nt][3]);
+    }
+}
+
+__global__ void __launch_bounds__(DRAFT_THREADS) qsa_draft_merge(QsaDraftArgs a) {
+    extern __shared__ __align__(16) float sm[];
+    float* weights = sm;
+    float* sums = sm + a.n_chunks;
+    __shared__ float reduced[WARPS];
+    __shared__ float partial_sums[4];
+    __shared__ float partial_acc[4][HD];
+    const int h = blockIdx.x, tid = threadIdx.x;
+    const float* part_acc = a.scratch;
+    const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
+    const float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
+    const int n_ids = __ldg(a.steps + kStepWidth);
+    const int cells_per_chunk = DRAFT_TILE * qsa_draft_tpc(n_ids);
+    const int nc = min(a.n_chunks, (n_ids + cells_per_chunk - 1) / cells_per_chunk);
+    const int kvh = h / G, head = h % G;
+    float mx = -FLT_MAX;
+    for (int c = tid; c < nc; c += DRAFT_THREADS) {
+        const int slot = kvh * a.n_chunks + c;
+        const float m = part_m[slot * G + head];
+        weights[c] = m;
+        sums[c] = part_l[slot * G + head];
+        mx = fmaxf(mx, m);
+    }
+    mx = warp_max(mx);
+    if ((tid & 31) == 0) reduced[tid >> 5] = mx;
+    __syncthreads();
+    float M = reduced[0];
+#pragma unroll
+    for (int w = 1; w < WARPS; ++w) M = fmaxf(M, reduced[w]);
+    for (int c = tid; c < nc; c += DRAFT_THREADS) {
+        const float m = weights[c];
+        weights[c] = m == -FLT_MAX ? -1.0f : __expf(m - M);
+    }
+    __syncthreads();
+    const int dg = tid & 63, cg = tid >> 6;
+    const size_t head_stride = (size_t) G * HD;
+    const float* pa = part_acc + ((size_t) (kvh * a.n_chunks) * G + head) * HD + 4 * dg;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float L = 0.0f;
+#pragma unroll 8
+    for (int c = cg; c < nc; c += 4) {
+        const float w = weights[c];
+        if (w < 0.0f) continue;
+        const float4 v = *reinterpret_cast<const float4*>(pa + (size_t) c * head_stride);
+        acc.x = fmaf(v.x, w, acc.x); acc.y = fmaf(v.y, w, acc.y);
+        acc.z = fmaf(v.z, w, acc.z); acc.w = fmaf(v.w, w, acc.w);
+        L = fmaf(sums[c], w, L);
+    }
+    *reinterpret_cast<float4*>(&partial_acc[cg][4 * dg]) = acc;
+    if (dg == 0) partial_sums[cg] = L;
+    __syncthreads();
+    const float total_l = partial_sums[0] + partial_sums[1] + partial_sums[2] + partial_sums[3];
+    const float total = (partial_acc[0][tid] + partial_acc[1][tid]) + (partial_acc[2][tid] + partial_acc[3][tid]);
+    a.attn[(size_t) h * HD + tid] = total_l > 0.0f ? total / total_l : 0.0f;
+}
+
+bool qsa_draft_wide_on() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_DRAFT_WIDE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+#endif
+}
+
+bool qsa_draft_device_ok() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
+#endif
+}
+
+bool qsa_draft_pools_ok(const QsaAttnPools& p) {
+    return p.k_q != nullptr && p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr &&
+           (reinterpret_cast<std::uintptr_t>(p.k_q) & 15u) == 0 &&
+           (reinterpret_cast<std::uintptr_t>(p.v_q) & 15u) == 0 &&
+           (reinterpret_cast<std::uintptr_t>(p.k_scale) & 7u) == 0 &&
+           (reinterpret_cast<std::uintptr_t>(p.v_scale) & 7u) == 0;
 }
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
@@ -1116,6 +1494,44 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                                                                 n_chunks, (int) cap, stride);
 }
 
+// Lapilli's wide draft path uses a 256-cell CTA tile and the Volta FP16 MMA
+// emulation above.  Keep the allocation opt-in and fall back cleanly if the
+// device cannot reserve the required dynamic shared memory.
+bool launch_draft_wide(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, cudaStream_t st) {
+    if (!qsa_draft_wide_on() || !qsa_draft_device_ok() || !qsa_draft_pools_ok(pools) ||
+        attn_kv_mode(pools) != 1 || cap < 8192) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<bool> configured[64];
+    if (!configured[dev].load(std::memory_order_acquire)) {
+        const cudaError_t e = cudaFuncSetAttribute(qsa_draft_chunk, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                    (int) sizeof(QsaDraftSmem));
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        (void) cudaFuncSetAttribute(qsa_draft_chunk, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        configured[dev].store(true, std::memory_order_release);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    QsaDraftArgs a{};
+    a.q = q; a.pools = pools; a.ids = ids; a.steps = steps;
+    a.n_kv_heads = (int) s.n_head_kv; a.page_size = (int) s.page_size;
+    a.n_chunks = n_chunks; a.cap = (int) cap;
+    a.stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    a.scale = 1.0f / sqrtf((float) HD);
+    a.scratch = scratch; a.attn = attn;
+    qsa_draft_chunk<<<dim3((unsigned) n_chunks, (unsigned) s.n_head_kv), DRAFT_THREADS,
+                     sizeof(QsaDraftSmem), st>>>(a);
+    const size_t merge_smem = (size_t) (2 * n_chunks + WARPS) * sizeof(float);
+    qsa_draft_merge<<<dim3((unsigned) s.n_head), DRAFT_THREADS, merge_smem, st>>>(a);
+    return true;
+}
+
 // qsa_decode_attn_batch's merge pass over the partials launch_chunks_batch wrote; `v2` names the merge kernel
 void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch, float* attn,
                         int64_t n_q, int v2, cudaStream_t st) {
@@ -1138,7 +1554,17 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    const bool draft = n_q == 1 && launch_draft_wide(q, pools, ids, steps, cap, s, scratch, attn, st);
+    if (!draft)
+        launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+    if (draft) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_batch draft: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
     launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
