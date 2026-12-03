@@ -722,7 +722,9 @@ struct Options {
     /// --adapt-swaps, an overlapped round's count follows the recent verify window instead (96..384,
     /// include/strata/core/adapt_budget.hpp).
     int adapt_every = 4;
-    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
+    bool adapt_every_given = false;
+    float adapt_decay = 0.7f;
+    bool adapt_decay_given = false;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     /// an expert is swapped into the VRAM tier only when its decayed routing count beats the one it replaces by more than
     /// this (--adapt-min-gain; both the blocking and the asynchronous tier)
     float adapt_min_gain = 1.5f;
@@ -2781,8 +2783,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
-        else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
-        else if (a == "--adapt-decay") o.adapt_decay = (float) std::atof(next("--adapt-decay"));
+        else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
+        else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(next("--adapt-decay")); o.adapt_decay_given = true; }
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
         else if (a == "--adapt-async") o.adapt_async = std::atoi(next("--adapt-async")) != 0 ? 1 : 0;
         else if (a == "--spec-min-p") o.spec_min_p = std::atof(next("--spec-min-p"));
@@ -7960,7 +7962,7 @@ int main(int argc, char** argv) {
         // --resident-experts pins its RAM copy after this point, and that copy also holds the lent slots' experts: what
         // has to fit is every expert the cache does not hold plus the 16384 loan (R9700 IQ3_XXS: 23.35 GiB at 16384)
         uint64_t pin_mib = 0;
-        if (o.resident_cpu_experts) {
+    if (o.resident_cpu_experts) {
             const uint64_t total = strata::kernels::cpu::expert_layout().total;
             const uint64_t cached = (uint64_t) std::max<int64_t>(0, (int64_t) xcache.bytes());
             pin_mib = ((total > cached ? total - cached : 0) +
@@ -8646,6 +8648,35 @@ int main(int argc, char** argv) {
         }
 #endif
     }
+    // #4870: when the GPU holds a middle fraction of the expert pairs, use a faster adaptive tier cadence.
+    // This is especially important for NVFP4 at 16 GiB per card, where the static profile covers only part of
+    // the 24,576 routed pairs.  The rule stays opt-out through STRATA_ADAPT_MID=0 and never overrides explicit
+    // --adapt-every, --adapt-swaps or --adapt-decay values.
+    {
+        const int64_t total_pairs = g.n_layers * g.n_expert;
+        int64_t live_slots = (int64_t) xcache.slots();
+        for (const auto& stp : stages) live_slots += (int64_t) stp->cache.slots();
+        const double cov = total_pairs > 0 ? (double) live_slots / (double) total_pairs : 0.0;
+        const char* mid_env = std::getenv("STRATA_ADAPT_MID");
+#if defined(STRATA_USE_HIP)
+        const bool mid_on = mid_env != nullptr ? std::atoi(mid_env) != 0 : false;
+#else
+        const bool mid_on = mid_env != nullptr ? std::atoi(mid_env) != 0 : true;
+#endif
+        if (mid_on && cov >= 0.15 && cov <= 0.65 && o.adapt_every > 0 && o.adapt_swaps > 0 &&
+            live_slots > 0 && live_slots < total_pairs) {
+            const int prev_ev = o.adapt_every, prev_sw = o.adapt_swaps;
+            const float prev_dc = o.adapt_decay;
+            if (!o.adapt_every_given) o.adapt_every = 2;
+            if (!o.adapt_swaps_given) o.adapt_swaps = 192;
+            if (!o.adapt_decay_given) o.adapt_decay = 0.92f;
+            if (o.adapt_every != prev_ev || o.adapt_swaps != prev_sw || o.adapt_decay != prev_dc)
+                std::fprintf(stderr, "strata generate: #4870 mid-coverage expert cache (%lld of %lld slots, %.1f%%): "
+                                     "adaptive defaults every %d -> %d, swaps %d -> %d, decay %.2f -> %.2f\n",
+                             (long long) live_slots, (long long) total_pairs, 100.0 * cov,
+                             prev_ev, o.adapt_every, prev_sw, o.adapt_swaps, prev_dc, o.adapt_decay);
+        }
+        }
     // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
     if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
     // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while

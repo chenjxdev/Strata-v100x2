@@ -10,6 +10,9 @@
 #   start-strata-v100-official.sh status
 set -euo pipefail
 
+# V100 draft attention path ported from the measured NVFP4/sm70 stack.
+export STRATA_QSA_DRAFT_WIDE=1
+
 INSTALL_DIR="${HOME}/.local/share/strata/install"
 TERMINAL_ROOT="${HOME}/.local/share/strata/terminal"
 LOG_DIR="/data/models/logs"
