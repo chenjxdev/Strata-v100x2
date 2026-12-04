@@ -40,10 +40,34 @@ bool g_ple_prefetch = true;
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
 bool ple_prefetch_enabled() { return g_ple_prefetch; }
 
+namespace {
+/// What `PleTable::open` read out of the table's own file, or nothing yet.  `ple_artifact_consts` prefers it.
+std::mutex g_installed_mu;
+PleConsts g_installed{};
+bool g_have_installed = false;
+}  // namespace
+
+void ple_install_artifact_consts(const PleConsts& c) {
+    std::lock_guard<std::mutex> lk(g_installed_mu);
+    g_installed = c;
+    g_have_installed = true;
+    // STRATA_PLE_CONSTS_TRACE=1: say which constants a run is hashing with (a diagnostic, off by default so a
+    // run's own output is unchanged)
+    if (std::getenv("STRATA_PLE_CONSTS_TRACE") != nullptr)
+        std::fprintf(stderr, "strata: PLE hash constants from the model file: vocab[0]=%llu offset[%d]=%llu eos=%d\n",
+                     (unsigned long long) c.vocab[0], PLE_N_HEADS - 1, (unsigned long long) c.offset[PLE_N_HEADS - 1],
+                     (int) c.eos);
+}
+
 PleConsts ple_artifact_consts() {
-    // docs/gguf-dump-shard1.txt, verbatim.  Written once here rather than derived, because `head_offsets` is
-    // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
-    // them instead of surfacing it.  The parity test checks the two agree.
+    {
+        std::lock_guard<std::mutex> lk(g_installed_mu);
+        if (g_have_installed) return g_installed;
+    }
+    // docs/gguf-dump-shard1.txt, verbatim: Qwen3.8-Flash-Next's own arrays, the answer for a file that declares
+    // none of the `ple.*` keys (and for the parity tests, which open no table).  Written once here rather than
+    // derived, because `head_offsets` is ALSO in the metadata as its own array - and deriving one from the other
+    // would hide a mismatch between them instead of surfacing it.  The parity test checks the two agree.
     PleConsts c{};
     c.mult[0] = 23703573157769ull;
     c.mult[1] = 20109073645365ull;
@@ -84,8 +108,8 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
             // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
             // itself EOS.  Storing first and then cutting would leave position s holding the real token while
             // position s+1 became EOS - one token of history too much.
-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
+            cut = cut || t < 0 || t == c.eos;
+            ctx[s] = cut ? c.eos : t;
         }
         for (int n = 2; n <= NGRAM_SIZE; ++n) {
             const uint64_t mixed = ngram_mixed(ctx, c.mult, n);
@@ -94,6 +118,16 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
                 const int h = base + g;
                 out[i * PLE_N_HEADS + h] = (uint32_t) (mixed % c.vocab[h] + c.offset[h]);
             }
+        }
+        // STRATA_PLE_ROWS_TRACE=1: every (token, prev, ctx, 16 rows) this host hash produces, in call order.  A
+        // diagnostic, off by default so a run's own output is unchanged.
+        if (std::getenv("STRATA_PLE_ROWS_TRACE") != nullptr) {
+            std::fprintf(stderr, "strata ple-rows: tok=%d prev={%d,%d} ctx={%lld,%lld,%lld} rows=",
+                         (int) tokens[i], (int) prev[i * n_prev], (int) prev[i * n_prev + 1],
+                         (long long) ctx[0], (long long) ctx[1], (long long) ctx[2]);
+            for (int h = 0; h < PLE_N_HEADS; ++h) std::fprintf(stderr, " %u", out[i * PLE_N_HEADS + h]);
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
         }
     }
 }
@@ -302,6 +336,85 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
     // rows: straddling, caching, in-flight tickets, keep-alive). This refusal was stale.
     impl_->n_rows = t->shape[1];
+
+    // ---- the hash constants are the FILE's, and they must fit the table they index ----
+    // `ple_artifact_consts()`'s literals are Flash-Next's (a 320,001,536-row table).  A model whose table is a
+    // different size hashes to rows that are not in it; the reader cannot report that - a row past the end is a
+    // short read, and the row buffer keeps whatever it held.  Read the file's arrays, install them, and refuse
+    // a table the constants do not fit rather than gather rows that are not there.
+    {
+        // The keys live in the shard that carries the model's metadata, which is NOT always the shard that
+        // carries the table: Qwen4-35B-A3B's `per_layer_token_embd.weight` is alone in shard 2 (three keys), and
+        // its `qwen4exp.ple.*` arrays are in shard 1.  So look in this file first and then in its siblings.
+        std::string pre = "qwen4exp.";
+        if (const MetaValue* a = impl_->file->get("general.architecture")) pre = a->s + ".";
+        const MetaValue* m = impl_->file->get(pre + "ple.layer_multipliers");
+        const MetaValue* v = impl_->file->get(pre + "ple.head_vocab_sizes");
+        const MetaValue* o = impl_->file->get(pre + "ple.head_offsets");
+        std::vector<std::unique_ptr<GgufFile>> siblings;
+        if (m == nullptr || v == nullptr || o == nullptr) {
+            for (const std::string& path : strata::gguf_split_paths(gguf_path)) {
+                if (path == gguf_path) continue;
+                std::unique_ptr<GgufFile> f;
+                try {
+                    f = std::make_unique<GgufFile>(path);
+                } catch (const std::exception&) {
+                    continue;
+                }
+                const MetaValue* a2 = f->get("general.architecture");
+                const std::string p2 = a2 ? a2->s + "." : pre;
+                if (m == nullptr) m = f->get(p2 + "ple.layer_multipliers");
+                if (v == nullptr) v = f->get(p2 + "ple.head_vocab_sizes");
+                if (o == nullptr) o = f->get(p2 + "ple.head_offsets");
+                if (m != nullptr && v != nullptr && o != nullptr) {
+                    pre = p2;
+                    siblings.push_back(std::move(f));   // the MetaValues point into it: keep it alive
+                    break;
+                }
+                siblings.push_back(std::move(f));
+            }
+        }
+        if (m != nullptr && v != nullptr && o != nullptr) {
+            if (m->type != MetaType::ARRAY || m->items.size() != (size_t) NGRAM_SIZE ||
+                v->type != MetaType::ARRAY || v->items.size() != (size_t) PLE_N_HEADS ||
+                o->type != MetaType::ARRAY || o->items.size() != (size_t) PLE_N_HEADS) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf,
+                              "PLE hash constants: %sple.layer_multipliers has %zu entries, head_vocab_sizes %zu, "
+                              "head_offsets %zu; this build hashes %d-grams into %d heads",
+                              pre.c_str(), m->items.size(), v->items.size(), o->items.size(), NGRAM_SIZE, PLE_N_HEADS);
+                err = buf;
+                close();
+                return false;
+            }
+            PleConsts pc{};
+            for (int i = 0; i < NGRAM_SIZE; ++i) pc.mult[i] = m->items[(size_t) i].u;
+            for (int i = 0; i < PLE_N_HEADS; ++i) {
+                pc.vocab[i] = v->items[(size_t) i].u;
+                pc.offset[i] = o->items[(size_t) i].u;
+                // every head's rows must be inside the table: a head whose range ends past it would gather rows
+                // that are not in the file at all
+                if (pc.vocab[i] == 0 || pc.offset[i] > impl_->n_rows || pc.vocab[i] > impl_->n_rows - pc.offset[i]) {
+                    char buf[320];
+                    std::snprintf(buf, sizeof buf,
+                                  "PLE hash constants: head %d indexes rows [%llu, %llu) of a %llu-row table",
+                                  i, (unsigned long long) pc.offset[i],
+                                  (unsigned long long) (pc.offset[i] + pc.vocab[i]),
+                                  (unsigned long long) impl_->n_rows);
+                    err = buf;
+                    close();
+                    return false;
+                }
+            }
+            for (const auto& f : siblings) {
+                if (const MetaValue* e = f->get(pre + "ple.eos_token_id")) { pc.eos = (int32_t) e->u; break; }
+            }
+            if (pc.eos == PLE_EOS_TOKEN_ID) {
+                if (const MetaValue* e = impl_->file->get(pre + "ple.eos_token_id")) pc.eos = (int32_t) e->u;
+            }
+            ple_install_artifact_consts(pc);
+        }
+    }
 
     // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
     // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0

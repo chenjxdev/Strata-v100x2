@@ -127,11 +127,14 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._ignore_merges = pre in INKLING_PRE_TYPES
+        # Qwen4-35B-A3B's "qwen4" pre-tokenizer is qwen35's split rule with ignore_merges on, as llama.cpp
+        # reads it (src/llama-vocab.cpp: pre_type = QWEN35; ignore_merges = true).  The rule itself is chosen
+        # by `pre` below; only the merges bypass follows this flag.
+        self._ignore_merges = pre in INKLING_PRE_TYPES or pre == "qwen4"
         if pre == "hy_v4":
             self._re = _Hy4Splits()
         else:
-            self._re = regex.compile(O200K_PATTERN if self._ignore_merges else QWEN35_PATTERN)
+            self._re = regex.compile(O200K_PATTERN if pre in INKLING_PRE_TYPES else QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:

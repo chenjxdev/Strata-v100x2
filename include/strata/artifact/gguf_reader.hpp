@@ -725,9 +725,23 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         {"hyper_connection.count", &core::ModelGeometry::hc, false},
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr, false},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff, false},
+        {"embedding_length_per_layer_input", &core::ModelGeometry::ple_head_dim, false},
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+
+    // An in-file MTP block (nextn_predict_layers) is not part of the trunk.  A build whose shape declares one
+    // takes it out of n_layers, as the compiled shape does; the default shape has n_mtp_layers = 0 and keeps
+    // every block as a layer, exactly as before.
+    const int64_t block_count = g.n_layers;
+    if (core::kCompiledGeometry.n_mtp_layers > 0) {
+        int64_t mtp = 0;
+        if (!read_int("nextn_predict_layers", mtp, false)) return err;
+        if (mtp > 0 && mtp < block_count) {
+            g.n_mtp_layers = mtp;
+            g.n_layers = block_count - mtp;
+        }
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -766,7 +780,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        // the array may cover every block (an in-file MTP block included); only the trunk's entries are checked
+        if (v->type != MetaType::ARRAY || v->items.size() != v->count ||
+            (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) block_count))
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

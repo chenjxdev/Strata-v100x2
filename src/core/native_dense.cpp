@@ -144,7 +144,10 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    // `.attn_qkv_gate.weight` is Qwen4-35B-A3B's FUSED qkv ++ gate: the GDN kernels read the two halves as two
+    // views of this one upload (WeightTable::split_fused), and the split name is what the kernels ask for.
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight",
+        ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
@@ -159,6 +162,16 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
 };
+// Qwen4-35B-A3B fuses the pairs the kernels read as BF16 too: `WeightTable::split_fused` dequantizes them from
+// the GGUF, so the canonical arena must skip the shape-only row the pack carries for them (the loader refuses
+// such a row it was not told to skip).  They are NOT served natively: no kernel reads them as GGUF blocks.
+bool fused_bf16_name(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return false;
+    static const char* suffixes[] = {".ssm_beta_alpha.weight", ".hc_attn_down_inject.weight",
+                                     ".hc_ffn_down_inject.weight"};
+    for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
+    return false;
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -166,10 +179,13 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            for (const auto& tensor : gguf.tensors()) {
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
+                else if (fused_bf16_name(tensor.name) && tensor.shape.size() == 2)
+                    out.insert(tensor.name);   // dequantized by WeightTable::split_fused, not uploaded here
+            }
         }
         return true;
     } catch (const std::exception& error) {

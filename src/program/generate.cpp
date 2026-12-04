@@ -3607,7 +3607,9 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        // The shape this build is compiled for: the default (no -DSTRATA_GEOMETRY) is Flash-Next's, which the
+        // published artifact matched; a build for another shape checks the pack against its own layer/expert count.
+        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -3959,6 +3961,15 @@ int main(int argc, char** argv) {
         // after keep_unquantized_ple_key so a --compat-bf16 pack's arena copy does not undo it.
         if (o.no_ple) skip.insert("blk.1.ple_key.weight");
         if (native_pack) skip.insert("token_embd.weight");
+        // An in-file MTP block (nextn_predict_layers) is never read by the engine - its drafts come from a
+        // converted directory (--mtp) - so its rows are skipped: a native pack holds them as shape only
+        // (dst_bytes 0), and the loader refuses a row it was not told to skip.
+        for (int64_t l = g.n_layers; l < g.n_layers + g.n_mtp_layers; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".nextn.";
+            for (const char* s : {"eh_proj.weight", "enorm.weight", "hnorm.weight", "shared_head_norm.weight",
+                                  "hc_head_down.weight", "hc_head_norm.weight", "hc_head_up.weight"})
+                skip.insert(pfx + s);
+        }
         // STRATA_HC_Q8=1: the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded, including on a layer split.
         if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested())
@@ -4076,6 +4087,13 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    }
+    // Qwen4-35B-A3B fuses four pairs of a layer's projections into one tensor each; both halves of every pair
+    // come from here, after the native projections are attached (the fused QKV+gate is served natively).
+    if (!wt.split_fused(o.native_dense_gguf, g, err, explicit_split ? 0 : -1,
+                        explicit_split ? split_at[0] : -1)) {
+        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+        return 1;
     }
 
     strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
@@ -4496,6 +4514,12 @@ int main(int argc, char** argv) {
         if (!o.native_dense_gguf.empty() &&
             !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
+                         err.c_str());
+            return false;
+        }
+        // the fused pairs of this stage's layers only (the others belong to another card)
+        if (!st.wt.split_fused(o.native_dense_gguf, g, err, trim ? lb : -1, trim ? le : -1)) {
+            std::fprintf(stderr, "strata generate: layer split, CUDA%d fused projections: %s\n", st.dev,
                          err.c_str());
             return false;
         }
@@ -5408,8 +5432,10 @@ int main(int argc, char** argv) {
     // Slot admission must leave room for the draft on the last stage; WDDM also requires the early upload.
     strata::core::MtpDrafter mtp;
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
-    // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    // slots' draft-KV copies use this one too.  It is the shape this build's kernels are compiled for, NOT a
+    // default-constructed ModelGeometry: the defaults are Flash-Next's whatever -DSTRATA_GEOMETRY the build asked for, so a
+    // qwen4_35b build read 512 experts of a 256-expert experts.bin and ran the hyper-connection kernels on n_embd 2560.
+    static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -7722,7 +7748,13 @@ int main(int argc, char** argv) {
     // reader, not what makes borrowing work: with --no-token-graph or --no-capture the map (and its device
     // copy, kept in sync for the paths that read one) is still built, and only the graph's hit wiring stays off.
     const bool borrow_residency = prefill_borrow_available && o.prefill_chunk > 0;
-    if (graph_residency || borrow_residency) {
+    // --spec's verify windows read the residency table on the DEVICE (Verifier::init refuses without it) and the
+    // window's CPU dispatch reads the host copy, and neither needs the token loop's pool or its token graph: a
+    // native (IQ) pack never captures the token graph at all (`!native_pack` at the capture site below), so
+    // `graph_residency` alone left --spec with no table to read and refused every such run.  The table is the
+    // cache's own bookkeeping, so it is built for whoever reads it.
+    const bool verify_residency = o.spec > 0 && o.expert_cache > 0 && xcache.slots() > 0;
+    if (graph_residency || borrow_residency || verify_residency) {
         host_res.assign((size_t) (g.n_layers * g.n_expert), strata::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
@@ -7790,6 +7822,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                          (long long) resident);
         } else {
+            // The window's dispatch leaves a resident expert's row at zero for the GPU, so the host table and the
+            // cache's device base must be set exactly when the verifier is handed the same device table (the spec
+            // block below) - never one without the other, or a resident expert would be computed by nobody.
+            // `--no-pool` leaves the R4 hit path unallocated, which is where these were set before.
+            if (verify_residency && !o.serve) {
+                drive.d.host_res = host_res.data();
+                if (drive.d.cache_base == nullptr) {
+                    drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
+                    drive.d.cache_blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+                    drive.d.cache_slot_off = xcache.slot_offsets();
+                }
+                std::fprintf(stderr, "strata generate: verify-window residency map: %lld resident experts "
+                                     "(--spec, without the token graph)\n", (long long) resident);
+            }
             std::fprintf(stderr, "strata generate: prompt-path residency map: %lld resident experts (the loan's "
                                  "bookkeeping, without the token graph)\n", (long long) resident);
         }
@@ -17976,7 +18022,7 @@ int main(int argc, char** argv) {
     // ---- plan v0.3 P5: the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop
     // then starts at the last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
-    int64_t spec_pos = 0;   // plan v0.3 P6: where the speculative loop starts (0 = not used)
+    int64_t spec_pos = -1;   // plan v0.3 P6: where the speculative loop starts (-1 = not used; 0 IS position 0)
     strata::prefill::Prefill prefill;
     // #1595: not by default when the cache holds every expert (nothing to take)
     strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
@@ -18092,9 +18138,40 @@ int main(int argc, char** argv) {
         // borrowing infrastructure: the runtime may run less than accepted (a shorter prompt), never more and
         // never another mode. A future refactor that flips either side fails here, loudly.
         if (posttouch_validated) {
+            // **THE LOAN THE ACCEPTED PLAN DID NOT BOOK, PRICED.**  The plan prices the prompt path against a
+            // full `--prefill` chunk, because it does not know how long this prompt is; when that chunk does not
+            // fit the cache's tail it books the chunk's OWN buffers - a real VRAM allocation, and the more
+            // expensive of the two.  The runtime prices the chunk THIS prompt needs (`plan_lend` halves it, then
+            // `equal_chunk` shrinks it again), so the loan often fits the same cache easily.  A borrowed prompt
+            // path carves inside the cache that is already open and touched and allocates nothing beside it, so
+            // lending where the plan owned spends strictly LESS VRAM than the accepted budget - never more, and
+            // never a buffer the plan did not account for.  Budget it, with both figures, instead of refusing;
+            // every other rule of the contract is untouched (a loan where the plan borrowed, a loan no larger
+            // than the accepted chunk, an owned path no larger than the accepted chunk).
+            strata::prefill::EffectivePrefillPlan accepted = effective_prefill;
+            if (borrow != nullptr && !accepted.borrowed && accepted.owned) {
+                const uint64_t cache_bytes = (uint64_t) std::max<int64_t>(0, xcache.bytes());
+                if (borrow_bytes == 0 || borrow_bytes > cache_bytes) {
+                    std::fprintf(stderr, "strata generate: the prompt path's loan (%.2f GiB) does not fit inside the "
+                                         "%lld-slot expert cache (%.2f GiB); refusing rather than departing from "
+                                         "the accepted budget\n",
+                                 (double) borrow_bytes / 1073741824.0, (long long) xcache.slots(),
+                                 (double) cache_bytes / 1073741824.0);
+                    return 1;
+                }
+                std::fprintf(stderr, "strata generate: the accepted VRAM plan owned the prompt path's buffers "
+                                     "(%.2f GiB); this prompt reads a %lld-token chunk, which the cache lends "
+                                     "%.2f GiB for - inside the cache, so no VRAM outside the accepted budget is "
+                                     "taken\n",
+                             (double) accepted.owned_bytes / 1073741824.0, (long long) o.prefill_chunk,
+                             (double) borrow_bytes / 1073741824.0);
+                accepted.borrowed = true;
+                accepted.owned = false;
+                accepted.lend_bytes = cache_bytes;   // the whole cache tail is what a loan may take
+            }
             const strata::prefill::RuntimePrefillUse actual{borrow != nullptr, o.prefill_chunk, borrow_bytes};
             const strata::prefill::RuntimePlanCheck contract =
-                strata::prefill::check_runtime_prefill_use(effective_prefill, actual);
+                strata::prefill::check_runtime_prefill_use(accepted, actual);
             if (!contract.ok) {
                 std::fprintf(stderr, "strata generate: %s; refusing rather than departing from the accepted "
                                      "budget\n", contract.why);
@@ -18411,7 +18488,7 @@ int main(int argc, char** argv) {
     // round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were emitted.
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
-    if (spec_pos > 0 && (int64_t) produced.size() < o.max_new && !ended) {
+    if (spec_pos >= 0 && (int64_t) produced.size() < o.max_new && !ended) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
             std::ifstream in(path);
             std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -18430,18 +18507,21 @@ int main(int argc, char** argv) {
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
-        if (thits.d_res == nullptr) {
-            std::fprintf(stderr, "strata generate: --spec needs the device residency table (--expert-profile, "
-                                 "--expert-cache and the token graph)\n");
+        if (d_res == nullptr) {
+            std::fprintf(stderr, "strata generate: --spec needs the device residency table: the verify windows read "
+                                 "it on the device, so it needs --expert-cache with slots (a profile fills them)\n");
             return 2;
         }
         mem_mark("the head and the prompt path");
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
-        vh.d_res = thits.d_res;
+        // The verify windows read the table the cache actually has - not the token graph's copy of it, which is
+        // only wired when the pool and the token graph are both on (`thits.d_res` is the same pointer there, so
+        // nothing changes for the runs that had it).
+        vh.d_res = d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
-        vh.cache_base = thits.cache_base;
-        vh.blob = thits.blob;
+        vh.cache_base = xcache.slots() > 0 ? (const uint8_t*) xcache.device_slot(0) : nullptr;
+        vh.blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);

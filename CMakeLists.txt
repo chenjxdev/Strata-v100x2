@@ -8,6 +8,38 @@
 # selected below so a binary never contains instructions its target GPU cannot execute.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.45.14 LANGUAGES CXX)
+# ---- the model shape the kernels are compiled for (include/strata/core/geometry.hpp) ----
+#   -DSTRATA_GEOMETRY=<name>        include/strata/core/geometries/<name>.hpp   (default: flash_next, this tree's own)
+#   -DSTRATA_GEOMETRY_FILE=<path>   any geometry header, for a shape that is not in the tree yet
+# With neither set (or flash_next) nothing is added: the compile commands are the ones the build had before
+# shapes were selectable.  Otherwise a one-line header <build>/strata_geometry/strata/core/geometry_selected.hpp
+# names the chosen file, its directory goes first on the include path, and STRATA_GEOMETRY_SELECTED is defined.
+set(STRATA_GEOMETRY "flash_next" CACHE STRING "model shape the kernels are compiled for: a header in include/strata/core/geometries")
+set(STRATA_GEOMETRY_FILE "" CACHE FILEPATH "a geometry header outside the tree (overrides STRATA_GEOMETRY)")
+set(_strata_geo_header "")
+if(STRATA_GEOMETRY_FILE)
+  if(NOT EXISTS "${STRATA_GEOMETRY_FILE}")
+    message(FATAL_ERROR "STRATA_GEOMETRY_FILE=${STRATA_GEOMETRY_FILE} does not exist")
+  endif()
+  get_filename_component(_strata_geo_header "${STRATA_GEOMETRY_FILE}" ABSOLUTE)
+  get_filename_component(_strata_geo_label "${STRATA_GEOMETRY_FILE}" NAME_WE)
+elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
+  set(_strata_geo_header "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core/geometries/${STRATA_GEOMETRY}.hpp")
+  if(NOT EXISTS "${_strata_geo_header}")
+    message(FATAL_ERROR "STRATA_GEOMETRY=${STRATA_GEOMETRY}: no ${_strata_geo_header}")
+  endif()
+  set(_strata_geo_label "${STRATA_GEOMETRY}")
+endif()
+if(_strata_geo_header)
+  set(_strata_geo_out "${CMAKE_BINARY_DIR}/strata_geometry")
+  file(MAKE_DIRECTORY "${_strata_geo_out}/strata/core")
+  file(WRITE "${_strata_geo_out}/strata/core/geometry_selected.hpp"
+       "// written by CMakeLists.txt: the shape this build is compiled for\n#pragma once\n#include \"${_strata_geo_header}\"\n")
+  include_directories(BEFORE "${_strata_geo_out}")
+  add_compile_definitions(STRATA_GEOMETRY_SELECTED=1)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strata_geo_header}")
+  message(STATUS "strata: compiled geometry ${_strata_geo_label} (${_strata_geo_header})")
+endif()
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)

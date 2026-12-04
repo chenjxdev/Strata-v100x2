@@ -44,7 +44,11 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    // Flash-Next's expert geometry by default; STRATA_BENCH_N_EMBD / STRATA_BENCH_N_FF time another shape
+    // (Qwen4-35B-A3B: 2048 / 512), on a GGUF whose experts have that shape.
+    const int64_t H = std::getenv("STRATA_BENCH_N_EMBD") ? std::atoll(std::getenv("STRATA_BENCH_N_EMBD")) : 2560;
+    const int64_t FF = std::getenv("STRATA_BENCH_N_FF") ? std::atoll(std::getenv("STRATA_BENCH_N_FF")) : 640;
+    const int64_t FF_FULL = FF;
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -152,6 +156,43 @@ int main(int argc, char** argv) {
         for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
             for (int k = 0; k < 2; ++k)
                 for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p));
+        {   // EXPDEC off / on (the fast expert-decode paths against the default kernels), same blobs, same phases
+            K::native_expert_set_mode(0, 0);
+            auto run_ex = [&](int on, int phase) {
+                K::native_expert_set_expdec(on);
+                K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, G, NE, dxq, dscr, dout, s);
+            };
+            auto time_ex = [&](int on, int phase) {
+                for (int i = 0; i < 10; ++i) run_ex(on, phase);
+                cudaEventRecord(e0, s);
+                for (int i = 0; i < iters; ++i) run_ex(on, phase);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                return 1e3 * ms / iters;
+            };
+            double ex[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
+            for (int round = 0; round < 3; ++round)
+                for (int k = 0; k < 2; ++k)
+                    for (int p = 0; p < 3; ++p) ex[k][p] = std::fmin(ex[k][p], time_ex(k, p));
+            // bitwise: EXPDEC against the default kernels
+            std::vector<float> a0(got.size()), a1(got.size());
+            K::native_expert_set_expdec(0);
+            run_ex(0, 0);
+            cudaMemcpyAsync(a0.data(), dout, a0.size() * 4, cudaMemcpyDeviceToHost, s);
+            K::native_expert_set_expdec(1);
+            run_ex(1, 0);
+            cudaMemcpyAsync(a1.data(), dout, a1.size() * 4, cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
+            size_t ediff = 0;
+            for (size_t i = 0; i < a0.size(); ++i) ediff += std::memcmp(&a0[i], &a1[i], 4) != 0;
+            std::printf("          EXPDEC off: all %7.1f us  gu %7.1f us  down %6.1f us | on: all %7.1f us  gu %7.1f us  down %6.1f us"
+                        "  (%.3fx) | %s\n", ex[0][0], ex[0][1], ex[0][2], ex[1][0], ex[1][1], ex[1][2], ex[0][0] / ex[1][0],
+                        ediff ? "DIFFERS" : "bitwise equal");
+            if (ediff) { std::printf("          %zu of %zu outputs differ\n", ediff, a0.size()); ++failures; }
+            K::native_expert_set_expdec(1);
+        }
         uint64_t fnv = 1469598103934665603ull;   // rolling output-byte checksum for cross-build comparison
         for (size_t i = 0; i < got.size() * 4; ++i) fnv = (fnv ^ reinterpret_cast<const uint8_t*>(got.data())[i]) * 1099511628211ull;
         std::printf("hash %016llx\n", (unsigned long long) fnv);

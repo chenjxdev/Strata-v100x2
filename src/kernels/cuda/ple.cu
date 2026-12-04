@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -187,6 +188,25 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
     if (i < n) y[i] = bf16_bits(x[i]);
 }
 
+// STRATA_PLE_DUMP=<path>: append one text line per (tag, row) with that row's f32 values.  A diagnostic, off by
+// default; skipped while the stream is capturing (a captured window cannot block on a read-back).
+void ple_dbg_row(const char* tag, const float* dev, size_t row, size_t n, void* stream) {
+    const char* path = std::getenv("STRATA_PLE_DUMP");
+    if (path == nullptr || dev == nullptr || stream == nullptr) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
+    std::vector<float> h(n);
+    if (cudaMemcpyAsync(h.data(), dev + row * n, n * sizeof(float), cudaMemcpyDeviceToHost,
+                        (cudaStream_t) stream) != cudaSuccess) return;
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return;
+    std::FILE* f = std::fopen(path, "ab");
+    if (f == nullptr) return;
+    std::fprintf(f, "%s row=%zu n=%zu", tag, row, n);
+    for (size_t i = 0; i < n; ++i) std::fprintf(f, " %.9g", (double) h[i]);
+    std::fprintf(f, "\n");
+    std::fclose(f);
+}
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "ple_block: %s: %s\n", what, cudaGetErrorString(e));
@@ -235,9 +255,14 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
     const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
+    // the invariants this kernel needs of the compiled shape (it was written for Flash-Next's 2560 / 10240 and
+    // now follows core/geometry.hpp): hc_dim is hc x n_embd, and n_embd is a whole number of 32-value Q8 blocks
+    static_assert(NG_HC_DIM == NG_HC * NG_N_EMBD && NG_N_EMBD % 32 == 0 && NG_HC > 0,
+                  "native PLE key geometry changed");
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
+    ple_dbg_row("ple_block-emb", emb, 0, (size_t) n_embd, stream);
+    ple_dbg_row("ple_block-in", hidden, 0, (size_t) hc_dim, stream);
 
     // One allocation for every intermediate.
     //
@@ -365,6 +390,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         ck(cudaMemcpyAsync(out.conv, d_conv, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "conv");
 
     ck(cudaGetLastError(), "launch");
+    ple_dbg_row("ple_block-out", out.result, 0, (size_t) hc_dim, stream);
     // **NO `cudaStreamSynchronize` HERE.**  It was there to make the function self-contained for the parity
     // test, and inside a capture it is an error - a caller that wants the result immediately synchronises
     // itself, and the engine's caller does not want that at all.
@@ -374,6 +400,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
     const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+    ple_dbg_row("ple_proj-in", hidden, 0, (size_t) hc_dim, stream);
     float* d_scratch = (float*) scratch;
     float* d_key = d_scratch;
     float* d_query = d_key + hc_dim;
@@ -385,6 +412,7 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
     float* norm_dst = out.normalized ? out.normalized : d_norm;
     NativePlePostopsBuffers buffers{d_query, norm_dst, d_gate, d_gated, norm_dst, d_conv, out.result};
     native_ple_postops(projected_key, hidden, projected_value, hist_rows, w, buffers, stream);
+    ple_dbg_row("ple_proj-out", out.result, 0, (size_t) hc_dim, stream);
 }
 
 }  // namespace strata::kernels

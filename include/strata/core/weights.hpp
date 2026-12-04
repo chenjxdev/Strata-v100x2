@@ -27,6 +27,8 @@
 // logits.  Python wrote the manifest and already parses it correctly.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstdint>
 #include <map>
 #include <set>
@@ -112,6 +114,13 @@ struct LoadReport {
 
 class WeightTable {
 public:
+    WeightTable() = default;
+    /// Frees the device copies `split_fused` uploaded for the fused views (the views point into them).
+    ~WeightTable();
+    /// The table owns device memory, so a copy would free it twice.
+    WeightTable(const WeightTable&) = delete;
+    WeightTable& operator=(const WeightTable&) = delete;
+
     /// The arena size the index asks for, readable WITHOUT loading anything - so a caller can size its
     /// `DeviceArena` before committing to the load, and a plan that cannot fit is refused at startup rather
     /// than halfway through a 5 GB upload.
@@ -134,6 +143,20 @@ public:
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
 
+    /// Qwen4-35B-A3B (GGUF arch qwen4exp) stores four pairs of a layer's projections FUSED in one tensor, where
+    /// this engine looks up two names: `attn_qkv_gate` = `attn_qkv` ++ `attn_gate`, `ssm_beta_alpha` =
+    /// `ssm_beta` ++ `ssm_alpha`, `hc_{attn,ffn}_down_inject` = `hc_{attn,ffn}_down` ++ `hc_{attn,ffn}_inject`.
+    /// The split is along `ne1` and the LEADING rows are the first name, which is the order llama.cpp's graph
+    /// reads them (`create_merged` then a view at offset 0 and one at `ggml_row_size(type, n_first)`).
+    ///
+    /// For every fused row whose two split names are ABSENT this inserts both halves into the table as views of
+    /// the one allocation, so every existing lookup keeps working unchanged; a table with no fused row is not
+    /// touched at all.  Call it after `load` AND after NativeDense::load, because the native GGUF projection is
+    /// split too.  `shards` is the GGUF the fused tensors are read from when the pack holds no bytes for them.
+    /// `layer_begin` / `layer_end` limit it to one stage's layers (-1 = every layer the table carries).
+    bool split_fused(const std::vector<std::string>& shards, const ModelGeometry& g, std::string& err,
+                     int64_t layer_begin = -1, int64_t layer_end = -1);
+
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
@@ -153,6 +176,7 @@ private:
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;
+    std::vector<void*> owned_;   ///< the BF16 copies `split_fused` uploaded (freed with the table)
 };
 
 }  // namespace strata::core

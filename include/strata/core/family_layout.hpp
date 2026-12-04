@@ -65,6 +65,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        // A qwen4exp file may carry an in-file MTP block (nextn_predict_layers).  Only a build whose shape
+        // declares one takes it out of the trunk: the default Flash-Next shape has n_mtp_layers = 0 and keeps
+        // every block as a layer, exactly as before.
+        if (kCompiledGeometry.n_mtp_layers > 0) num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
@@ -97,7 +101,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    // the shape THIS build's kernels were compiled for (-DSTRATA_GEOMETRY; the default is Flash-Next's)
+    const ModelGeometry& c = kCompiledGeometry;
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);
@@ -236,40 +241,85 @@ inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
 /// Whether the family's table names every blk.* tensor its files carry (then an unnamed one is an error).
 inline bool layout_table_complete(const ModelGeometry& g) { return g.family == strata::ModelFamily::Qwen35Moe; }
 
+
+/// Qwen4-35B-A3B (GGUF arch qwen4exp) stores four pairs of a layer's projections FUSED in one tensor, in the order
+/// llama.cpp's graph reads them: the LEADING rows are the first name, the trailing rows the second.  A file that
+/// carries the fused tensor satisfies BOTH entries of the pair, so `check_gguf_layout` accepts it; a file that
+/// carries the split names is looked up first and checked exactly as before.
+inline bool fused_alternative(const ModelGeometry& g, const std::string& name, std::string& fused, int64_t& rows_lead,
+                              int64_t& rows_trail) {
+    if (g.family != strata::ModelFamily::Qwen4Exp) return false;
+    struct Pair { const char* fused; const char* lead; const char* trail; int shape; };
+    static const Pair pairs[] = {
+        {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", 0},
+        {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", 1},
+        {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", 2},
+        {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", 2},
+    };
+    for (const Pair& p : pairs) {
+        if (name != p.lead && name != p.trail) continue;
+        if (p.shape == 0) { rows_lead = g.ssm_conv_channels; rows_trail = g.ssm_value_dim; }
+        else if (p.shape == 1) { rows_lead = rows_trail = g.ssm_v_heads; }
+        else if (g.has_hyper_connections()) { rows_lead = g.hc_lr; rows_trail = g.hc; }
+        else return false;
+        fused = p.fused;
+        return true;
+    }
+    return false;
+}
+
 /// Checks the model `m` (all shards) against the layout table of `g`.  `checked` counts the tensors found.
 inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g, std::string& err,
                               size_t* checked = nullptr) {
     std::set<std::string> named;
     size_t n = 0;
-    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    auto check = [&](const std::string& name, const std::vector<int64_t>& shape, const std::string& prefix) {
         named.insert(name);
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
+        std::vector<int64_t> want = shape;
+        std::string what = name;
         if (!t) {
-            err = "missing " + name;
-            return false;
+            // the fused alternative (Qwen4-35B-A3B): one tensor whose rows are the two entries end to end
+            std::string fused;
+            int64_t rows_lead = 0, rows_trail = 0;
+            if (prefix.empty() || shape.size() != 2 ||
+                !fused_alternative(g, name.substr(prefix.size()), fused, rows_lead, rows_trail)) {
+                err = "missing " + name;
+                return false;
+            }
+            what = prefix + fused;
+            named.insert(what);
+            t = m.find(what, &s);
+            if (!t) {
+                err = "missing " + name + " (and no fused " + what + " either)";
+                return false;
+            }
+            want = {shape[0], rows_lead + rows_trail};
         }
-        bool same = t->shape.size() == shape.size();
-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
+        bool same = t->shape.size() == want.size();
+        for (size_t i = 0; same && i < want.size(); ++i) same = t->shape[i] == (uint64_t) want[i];
         if (!same) {
-            std::string got, want;
+            std::string got, need;
             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
-            for (int64_t d : shape) want += (want.empty() ? "" : ", ") + std::to_string(d);
-            err = name + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + want + "]";
+            for (int64_t d : want) need += (need.empty() ? "" : ", ") + std::to_string(d);
+            err = what + " is [" + got + "], the " + strata::model_family_title(g.family) + " layout wants [" + need + "]";
             return false;
         }
         if (!m.in_bounds(*t, s)) {
-            err = name + " (" + t->type_name() + ") has no known size inside " + m.shard(s).path();
+            err = what + " (" + t->type_name() + ") has no known size inside " + m.shard(s).path();
             return false;
         }
         ++n;
         return true;
     };
     for (const TensorWant& w : global_tensors(g))
-        if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+        if (!check(w.name, w.shape, "")) return false;
+    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
         for (const TensorWant& w : layer_tensors(g, l))
-            if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
+            if (!check(prefix + w.name, w.shape, prefix)) return false;
+    }
     if (layout_table_complete(g)) {
         for (size_t s = 0; s < m.size(); ++s)
             for (const strata::TensorInfo& t : m.shard(s).tensors())

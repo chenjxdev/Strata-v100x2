@@ -64,6 +64,7 @@ const char* name_of(int t) {
         case 42: return "Q2_0";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
@@ -85,7 +86,8 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
-            std::memcpy(&w[o], &h, 2);
+            if (t == 14) std::memcpy(&w[o + bs - 2], &h, 2);   // Q6_K: d is the block's last field
+            else std::memcpy(&w[o], &h, 2);
             if (t == 12 || t == 13 || t == 7) {   // Q4_K / Q5_K (d, dmin) and Q5_1 (d, m): the second half is finite too
                 const uint16_t h2 = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
                 std::memcpy(&w[o + 2], &h2, 2);
@@ -434,7 +436,10 @@ int main(int argc, char** argv) {
     // the generic multi kernel or the V2K one on gfx12: both are bitwise the old kernels)
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
-    for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
+    // Qwen4-35B-A3B's geometry: every K-quant gate/up x down pair its pack uses (run with STRATA_EXPDEC=1 to
+    // compare the EXPDEC window kernels with the per-entry ones, and with =0 for the multi kernels).
+    for (int gu : {12, 13, 14})
+        for (int dt : {13, 14}) check_grouped(gu, dt, 2048, 512, s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);

@@ -58,6 +58,7 @@ struct ModelGeometry {
     int64_t n_ff_shexp = 640;       ///< the shared expert's FFN width (qwen4exp: equal to n_ff, read_geometry checks)
     ModelFamily family = ModelFamily::Qwen4Exp;
     int64_t n_mtp_layers = 0;       ///< MTP blocks inside the model file, after the trunk (qwen35moe: blk.40)
+    int64_t ple_head_dim = 160;     ///< embedding_length_per_layer_input: the PLE table's row width (kernels/ngram.hpp)
 
     constexpr bool has_indexer() const { return idx_q_heads > 0; }              ///< false: dense attention only
     constexpr bool has_hyper_connections() const { return hc > 0; }             ///< false: plain pre-norm residual
@@ -68,7 +69,12 @@ struct ModelGeometry {
 };
 
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+// The default (no -DSTRATA_GEOMETRY) is Qwen3.8-Flash-Next's, the shape this tree was written for; a build for
+// another shape defines STRATA_GEOMETRY_SELECTED and gets kCompiledGeometry from the selected header below.
+#if !defined(STRATA_GEOMETRY_SELECTED)
 inline constexpr ModelGeometry kCompiledGeometry{};
+#endif
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
@@ -77,3 +83,10 @@ inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
 }
 
 }  // namespace strata::core
+
+// A build for another model shape: CMake writes <build>/strata_geometry/strata/core/geometry_selected.hpp (a
+// one-line #include of the chosen include/strata/core/geometries/<name>.hpp) and defines
+// STRATA_GEOMETRY_SELECTED.  That header needs ModelGeometry, so it comes after the namespace closes.
+#if defined(STRATA_GEOMETRY_SELECTED)
+#include "strata/core/geometry_selected.hpp"
+#endif

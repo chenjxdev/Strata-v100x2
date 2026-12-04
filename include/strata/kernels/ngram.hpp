@@ -22,20 +22,23 @@
 // All of those are asserted observable in `ple_parity.cpp` rather than trusted.
 #pragma once
 
+#include "strata/core/geometry.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace strata::kernels {
 
-// ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+// ---- geometry: the shape this build is compiled for (core/geometry.hpp's kCompiledGeometry; the default is
+// Flash-Next's, whose values are the ones docs/gguf-metadata.txt confirms against the artifact) ----
+inline constexpr int NG_N_EMBD = (int) strata::core::kCompiledGeometry.n_embd;          // n_embd
+inline constexpr int PLE_HEAD_DIM = (int) strata::core::kCompiledGeometry.ple_head_dim;  // embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
-inline constexpr int NG_HC = 4;                 // hyper_connection.count
+inline constexpr int NG_HC = (int) strata::core::kCompiledGeometry.hc;                 // hyper_connection.count
 inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
@@ -92,8 +95,21 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    int32_t eos = PLE_EOS_TOKEN_ID;   ///< `qwen4exp.ple.eos_token_id`: the value a cut position takes
 };
 PleConsts ple_artifact_consts();
+
+/// **THE CONSTANTS ARE THE FILE'S, NOT THIS TREE'S.**  `qwen4exp.ple.layer_multipliers`,
+/// `qwen4exp.ple.head_vocab_sizes` and `qwen4exp.ple.head_offsets` are per-artifact prime tables (this tree's
+/// literals are Qwen3.8-Flash-Next's: vocab sizes around 20,000,003 and offsets up to 300,001,275, which is a
+/// 320,001,536-row table).  A model whose table is a different size - Qwen4-35B-A3B's is 160,003,584 rows, with
+/// vocab sizes around 10,000,019 - hashes to rows that do not exist, and a row read past the end of the table
+/// is not an error the reader can report: it is a plausible embedding of the wrong values, or a short read that
+/// leaves the row buffer as it was.  `PleTable::open` therefore reads the three arrays (and the EOS id) out of
+/// the file it just opened and installs them here; `ple_artifact_consts` returns them from then on.  With no
+/// table open - and for a file that declares none of the keys - the literals below are the answer, exactly as
+/// before.
+void ple_install_artifact_consts(const PleConsts& c);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

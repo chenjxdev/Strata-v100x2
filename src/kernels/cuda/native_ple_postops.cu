@@ -30,10 +30,14 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, H = (int) strata::core::kCompiledGeometry.hc,
+              D = N * H, HISTORY = 9;
 static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
@@ -219,6 +223,25 @@ void validate(Span span) {
     if (!p || p % span.alignment || p > std::numeric_limits<uintptr_t>::max() - span.bytes)
         throw std::invalid_argument("native PLE postops require nonnull aligned bounded spans");
 }
+// STRATA_PLE_DUMP=<path>: append one text line per (tag, row) with that row's f32 values, so a PLE block's inputs
+// and outputs can be compared between the prompt path and the decode path.  A diagnostic, off by default.
+void ple_dbg_row(const char* tag, const float* dev, size_t row, size_t n, void* stream) {
+    const char* path = std::getenv("STRATA_PLE_DUMP");
+    if (path == nullptr || dev == nullptr || stream == nullptr) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t) stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)
+        return;   // a captured window cannot block on a read-back; the diagnostics are for the un-captured paths
+    std::vector<float> h(n);
+    if (cudaMemcpyAsync(h.data(), dev + row * n, n * sizeof(float), cudaMemcpyDeviceToHost,
+                        (cudaStream_t) stream) != cudaSuccess) return;
+    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) return;
+    std::FILE* f = std::fopen(path, "ab");
+    if (f == nullptr) return;
+    std::fprintf(f, "%s row=%zu n=%zu", tag, row, n);
+    for (size_t i = 0; i < n; ++i) std::fprintf(f, " %.9g", (double) h[i]);
+    std::fprintf(f, "\n");
+    std::fclose(f);
+}
 void launch_check() {
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
@@ -262,14 +285,21 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    for (int t = 0; t < T && t < 4; ++t) ple_dbg_row("pf-batch-in", hidden, (size_t) t, (size_t) D, stream);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
     broadcast_batch_kernel<<<blocks, 256, 0, st>>>(value, gate, gated, T);
     rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
+    for (int t = 0; t < T && t < 4; ++t) {
+        ple_dbg_row("pf-gate", gate, (size_t) t, (size_t) H, stream);
+        ple_dbg_row("pf-gated", gated, (size_t) t, (size_t) D, stream);
+        ple_dbg_row("pf-normalized", query_norm, (size_t) t, (size_t) D, stream);
+    }
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
     launch_check();
+    for (int t = 0; t < T && t < 4; ++t) ple_dbg_row("pf-batch-out", hidden, (size_t) t, (size_t) D, stream);
 }
 
 void native_ple_postops_batch_snap(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
@@ -279,6 +309,7 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);
+    for (int t = 0; t < T && t < 4; ++t) ple_dbg_row("vf-snap-in", hidden, (size_t) t, (size_t) D, stream);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(key, w.norm_key, key, N, NG_RMS_EPS);
     rms_rep_rt_kernel<<<rows, 1024, 0, st>>>(hidden, w.norm_query, query_norm, N, NG_RMS_EPS);
     gate_kernel<<<rows, 512, 0, st>>>(key, query_norm, gate, 1.0f / std::sqrt(float(N)));
@@ -287,5 +318,6 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
+    for (int t = 0; t < T && t < 4; ++t) ple_dbg_row("vf-snap-out", hidden, (size_t) t, (size_t) D, stream);
 }
 } // namespace strata::kernels

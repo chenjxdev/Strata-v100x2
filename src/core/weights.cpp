@@ -3,8 +3,13 @@
 #include <vector>
 #include <cmath>
 
+#include "strata/artifact/dequant.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
+
+#include <memory>
 
 #include <cinttypes>
 #include <cuda_runtime.h>
@@ -85,6 +90,147 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     if (fseeko(f, (off_t) off, SEEK_SET) != 0) { err = std::string(what) + ": seek failed"; return false; }
 #endif
     if (std::fread(dst, 1, n, f) != n) { err = std::string(what) + ": short read"; return false; }
+    return true;
+}
+
+
+/// The four fused pairs of a qwen4exp layer (Qwen4-35B-A3B).  `lead` is the name of the LEADING rows of the fused
+/// tensor and `trail` the name of the trailing rows - the order llama.cpp's graph reads them.
+struct FusedPair {
+    const char* fused;   ///< the name the GGUF and the pack carry
+    const char* lead;
+    const char* trail;
+    int shape;           ///< which geometry fields give the width and the row split (see fused_shape)
+    bool bf16;           ///< the consumers read these halves as BF16 `data`, not as native GGUF blocks
+};
+
+constexpr FusedPair kFusedPairs[] = {
+    {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", 0, false},
+    {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", 1, true},
+    {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", 2, true},
+    {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", 2, true},
+};
+
+/// The contiguous width and the row split of one fused pair, from the geometry the file declares.
+bool fused_shape(const ModelGeometry& g, int shape, int64_t& ne0, int64_t& rows_lead, int64_t& rows_trail) {
+    switch (shape) {
+    case 0:   // attn_qkv (the conv channels) then attn_gate (the value dim)
+        ne0 = g.n_embd;
+        rows_lead = g.ssm_conv_channels;
+        rows_trail = g.ssm_value_dim;
+        return true;
+    case 1:   // ssm_beta then ssm_alpha, one column per value head
+        ne0 = g.n_embd;
+        rows_lead = rows_trail = g.ssm_v_heads;
+        return true;
+    case 2:   // the hyper-connection low-rank read, then the inject rows
+        if (!g.has_hyper_connections()) return false;
+        ne0 = g.hc_dim();
+        rows_lead = g.hc_lr;
+        rows_trail = g.hc;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// f32 -> bf16, ggml's round-to-nearest-even (`ggml_compute_fp32_to_bf16`): a NaN stays a quiet NaN, everything
+/// else rounds the top 16 bits.  The fused beta/alpha and hyper-connection halves are read as BF16.
+uint16_t bf16_of(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    if ((x & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((x >> 16) | 0x0040u);
+    return (uint16_t) ((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
+}
+
+/// One GGUF block -> `block_elems` f32 values, for the encodings `strata/artifact/dequant.hpp` transcribes from
+/// ggml.  False for a type it has no reference dequantizer for: the caller refuses rather than guessing.
+bool dequant_block(uint32_t type, const uint8_t* block, float* out, int block_elems) {
+    switch (type) {
+    case 0: strata::dequantize_f32(block, out, block_elems); return true;
+    case 1: strata::dequantize_f16(block, out, block_elems); return true;
+    case 30: strata::dequantize_bf16(block, out, block_elems); return true;
+    case 2: strata::dequantize_q4_0(block, out); return true;
+    case 6: strata::dequantize_q5_0(block, out); return true;
+    case 7: strata::dequantize_q5_1(block, out); return true;
+    case 8: strata::dequantize_q8_0(block, out); return true;
+    case 11: strata::dequantize_q3_K(block, out); return true;
+    case 12: strata::dequantize_q4_K(block, out); return true;
+    case 13: strata::dequantize_q5_K(block, out); return true;
+    case 14: strata::dequantize_q6_K(block, out); return true;
+    case 20: strata::dequantize_iq4_nl(block, out); return true;
+    case 23: strata::dequantize_iq4_xs(block, out); return true;
+    case 42: strata::dequantize_q2_0(block, out); return true;
+    default: return false;
+    }
+}
+
+/// The two views' `data` and plane distances for a fused row that is RESIDENT in the arena.
+///
+/// THE PLANES ARE ADDRESSED AS `data`, `data + codes_bytes`, `data + codes_bytes + scales_bytes` (see
+/// `plane_ptrs` in src/core/layer.cpp), so for a view the two sizes are DISTANCES from that view's own codes -
+/// not the sizes of its planes.  The split is along `ne1`, and each plane of the fused row is `rows` copies of one
+/// row's worth, so:
+///   * the LEADING view keeps the base pointer: its scale plane is the fused row's own scale plane (the distance
+///     is the fused `codes_bytes`) and its offset plane follows the WHOLE fused scale plane;
+///   * the TRAILING view's codes start `rows_lead * ne0 * code_bits / 8` bytes in, its scale plane at
+///     `codes_total + rows_lead * (ne0 / group_elems) * 4` and its offset plane after the whole scale plane.
+/// The block arithmetic is checked against the row's OWN recorded plane sizes and against the group / code-block
+/// sizes, so a file whose halves are not whole blocks is refused instead of read at a wrong offset.
+bool split_resident(const WeightRef& fused, const std::string& name, int64_t ne0, int64_t rows_lead,
+                    int64_t rows_trail, WeightRef& a, WeightRef& b, std::string& err) {
+    const uint64_t rows_total = (uint64_t) (rows_lead + rows_trail);
+    if (!fused.quantized()) {
+        // a plain row: the halves are contiguous, so the trailing view is one pointer offset
+        const uint64_t elem = fused.kind == WeightKind::Bf16InF32 ? 2u : fused.kind == WeightKind::F32 ? 4u : 0u;
+        if (elem == 0 || fused.bytes != (uint64_t) fused.elements * elem) {
+            err = name + ": not a BF16 or F32 row the fused halves can be cut from";
+            return false;
+        }
+        a.data = fused.data;
+        b.data = (const uint8_t*) fused.data + (uint64_t) rows_lead * (uint64_t) ne0 * elem;
+        a.bytes = (uint64_t) a.elements * elem;
+        b.bytes = (uint64_t) b.elements * elem;
+        a.codes_bytes = a.scales_bytes = a.offset_bytes = 0;
+        b.codes_bytes = b.scales_bytes = b.offset_bytes = 0;
+        return true;
+    }
+    const uint64_t codes_row = (uint64_t) ne0 * (uint64_t) fused.code_bits / 8;
+    const uint64_t groups_row = (uint64_t) ne0 / (uint64_t) fused.group_elems;
+    const uint64_t scale_row = groups_row * 4;                          // engine form: always 4 B per scale
+    const uint64_t offset_row = fused.has_offset ? groups_row * 4 : 0;
+    const uint64_t codes_total = codes_row * rows_total;
+    const uint64_t scale_total = scale_row * rows_total;
+    const uint64_t offset_total = offset_row * rows_total;
+    // every half must be whole code bytes AND whole groups, and the trailing codes must start 4-byte aligned so
+    // the float plane that follows them is aligned
+    if ((fused.code_bits != 2 && fused.code_bits != 4 && fused.code_bits != 8) || fused.group_elems <= 0 ||
+        ne0 % (8 / fused.code_bits) != 0 || ne0 % fused.group_elems != 0 ||
+        ((uint64_t) rows_lead * (uint64_t) ne0) % (uint64_t) fused.group_elems != 0 ||
+        ((uint64_t) rows_trail * (uint64_t) ne0) % (uint64_t) fused.group_elems != 0 ||
+        ((uint64_t) rows_lead * codes_row) % 4 != 0 || fused.codes_bytes != codes_total ||
+        fused.scales_bytes != scale_total || fused.offset_bytes != offset_total ||
+        fused.bytes != codes_total + scale_total + offset_total) {
+        char buf[400];
+        std::snprintf(buf, sizeof buf,
+                      "%s: the recorded planes (codes %llu, scales %llu, offsets %llu of %llu B) are not the layout "
+                      "a split at %lld + %lld rows of %lld needs",
+                      name.c_str(), (unsigned long long) fused.codes_bytes, (unsigned long long) fused.scales_bytes,
+                      (unsigned long long) fused.offset_bytes, (unsigned long long) fused.bytes,
+                      (long long) rows_lead, (long long) rows_trail, (long long) ne0);
+        err = buf;
+        return false;
+    }
+    a.data = fused.data;
+    a.codes_bytes = codes_total;
+    a.scales_bytes = scale_total;
+    a.offset_bytes = (uint64_t) rows_lead * offset_row;
+    a.bytes = a.codes_bytes + a.scales_bytes + a.offset_bytes;
+    b.data = (const uint8_t*) fused.data + (uint64_t) rows_lead * codes_row;
+    b.codes_bytes = (uint64_t) rows_trail * codes_row + (uint64_t) rows_lead * scale_row;
+    b.scales_bytes = (uint64_t) rows_trail * scale_row + (uint64_t) rows_lead * offset_row;
+    b.offset_bytes = (uint64_t) rows_trail * offset_row;
+    b.bytes = b.codes_bytes + b.scales_bytes + b.offset_bytes;
     return true;
 }
 
@@ -598,6 +744,246 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         w->bytes = q.size() + sc.size() * 4;
     }
     bytes = total;
+    return true;
+}
+
+WeightTable::~WeightTable() {
+    for (void* p : owned_)
+        if (p != nullptr) cudaFree(p);
+}
+
+bool WeightTable::split_fused(const std::vector<std::string>& shards, const ModelGeometry& g, std::string& err,
+                              int64_t layer_begin, int64_t layer_end) {
+    struct Work {
+        std::string name, prefix;
+        const FusedPair* pair = nullptr;
+        int64_t ne0 = 0, rows_lead = 0, rows_trail = 0;
+        bool from_gguf = false;   // read as BF16, and the pack holds no BF16 bytes to cut the halves from
+        uint64_t slice = 0;       // where its BF16 copy starts inside the one allocation
+    };
+    std::vector<Work> todo;
+    uint64_t pool = 0;
+    for (const auto& row : table_) {
+        const std::string& name = row.first;
+        if (name.rfind("blk.", 0) != 0) continue;
+        for (const FusedPair& p : kFusedPairs) {
+            if (!name.ends_with(p.fused)) continue;
+            const std::string prefix = name.substr(0, name.size() - std::strlen(p.fused));
+            // A file that carries the split names needs nothing here: its rows already ARE the two tensors.  This
+            // is the whole of the "no behaviour change without the fused names" guarantee.
+            if (table_.count(prefix + p.lead) != 0 || table_.count(prefix + p.trail) != 0) break;
+            if (layer_begin >= 0) {
+                const long long layer = std::strtoll(name.c_str() + 4, nullptr, 10);
+                if (layer < layer_begin || layer >= layer_end) break;
+            }
+            Work w;
+            w.name = name;
+            w.prefix = prefix;
+            w.pair = &p;
+            if (!fused_shape(g, p.shape, w.ne0, w.rows_lead, w.rows_trail)) {
+                err = name + ": this geometry has no shape for the fused pair";
+                return false;
+            }
+            const WeightRef& fused = row.second;
+            if (fused.ne0 != w.ne0 || fused.ne1 != w.rows_lead + w.rows_trail) {
+                char buf[320];
+                std::snprintf(buf, sizeof buf, "%s is [%lld, %lld]; the fused pair wants [%lld, %lld + %lld]",
+                              name.c_str(), (long long) fused.ne0, (long long) fused.ne1, (long long) w.ne0,
+                              (long long) w.rows_lead, (long long) w.rows_trail);
+                err = buf;
+                return false;
+            }
+            if (p.bf16) {
+                // The halves are read as BF16.  The arena's own bytes serve them when the fused row is a plain
+                // BF16 / F32 row; otherwise (the live pack: a shape-only row, the tensor quantized in the GGUF)
+                // the GGUF's blocks are dequantized into the copy below.
+                const uint64_t elem = (!fused.quantized() && fused.data != nullptr)
+                                          ? (fused.kind == WeightKind::Bf16InF32 ? 2u
+                                             : fused.kind == WeightKind::F32 ? 4u : 0u)
+                                          : 0u;
+                if (elem != 0 && fused.bytes != (uint64_t) fused.elements * elem) {
+                    err = name + ": the arena bytes do not match the row's element count";
+                    return false;
+                }
+                if (elem == 0) {
+                    w.from_gguf = true;
+                    w.slice = (pool + 255) & ~(uint64_t) 255;
+                    pool = w.slice + (uint64_t) w.ne0 * (uint64_t) (w.rows_lead + w.rows_trail) * 2;
+                }
+            }
+            todo.push_back(std::move(w));
+            break;
+        }
+    }
+    if (todo.empty()) return true;
+
+    // STRATA_HC_REQ8 (`load_hc_q8`) reads a SKIPPED row's values back out of the pack file by that row's own span,
+    // and a fused view has none: it would quantize a row whose source is not there.  Refuse rather than run the
+    // experiment on something it cannot see.  (STRATA_HC_Q8 - NativeDense's Q8_0 read - needs nothing here: it
+    // quantizes the resident BF16 `down` views per row, exactly as it does the split names.)
+    if (const char* e = std::getenv("STRATA_HC_REQ8"); e != nullptr && std::atoi(e) != 0) {
+        err = "STRATA_HC_REQ8 is not supported with a fused pack (" + todo.front().name +
+              " and the other fused tensors): the experiment reads its source bytes from the pack file";
+        return false;
+    }
+
+    // ONE allocation for every BF16 copy: `load` makes one cudaMalloc per matrix and the driver backs each with a
+    // 2 MiB granule (see src/core/native_dense.cpp), which for the ~82 hyper-connection copies of 4.26 MiB would
+    // cost ~140 MiB of slack.
+    uint8_t* copies = nullptr;
+    if (pool != 0) {
+        if (cudaMalloc((void**) &copies, pool) != cudaSuccess) {
+            cudaGetLastError();
+            err = "fused views: cudaMalloc of " + std::to_string(pool) + " B for the BF16 copies failed";
+            return false;
+        }
+        owned_.push_back(copies);
+    }
+    // the shards, opened once and only when a fused row has to be dequantized from the GGUF
+    std::vector<std::unique_ptr<strata::GgufFile>> files(shards.size());
+    auto gguf_tensor = [&](const std::string& name, const strata::GgufFile*& file) -> const strata::TensorInfo* {
+        for (size_t i = 0; i < shards.size(); ++i) {
+            if (!files[i]) {
+                try {
+                    files[i] = std::make_unique<strata::GgufFile>(shards[i]);
+                } catch (const std::exception& error) {
+                    err = std::string("fused views: ") + error.what();
+                    return nullptr;
+                }
+            }
+            if (const strata::TensorInfo* t = files[i]->find(name)) {
+                file = files[i].get();
+                return t;
+            }
+        }
+        return nullptr;
+    };
+
+    for (const Work& w : todo) {
+        const WeightRef fused = table_.at(w.name);
+        WeightRef a = fused, b = fused;   // everything the fused row carries; the shape and the planes follow
+        a.ne1 = w.rows_lead;
+        b.ne1 = w.rows_trail;
+        a.elements = w.ne0 * w.rows_lead;
+        b.elements = w.ne0 * w.rows_trail;
+        // a view has no span of its own in the pack file: the two readers of `src_off` (`read_bf16_host` and
+        // `load_hc_q8`) are refused for the fused case
+        a.src_off = 0;
+        a.src_bytes = 0;
+        b.src_off = 0;
+        b.src_bytes = 0;
+
+        if (w.pair->bf16 && !w.from_gguf) {
+            if (!split_resident(fused, w.name, w.ne0, w.rows_lead, w.rows_trail, a, b, err)) return false;
+            a.resident = b.resident = true;
+        } else if (w.pair->bf16) {
+            // ---- the halves the kernels read as BF16 (`gdn_ab_multi`, `gr_read`, the prompt path's `bf16_proj`):
+            //      the fused row is Q8_0 / Q5_K in the file and shape-only in the pack, so dequantize it once and
+            //      let the two views be the two halves of that one copy
+            if (shards.empty()) {
+                err = w.name + ": the fused halves are read as BF16 and the pack holds no bytes for them - pass the "
+                               "GGUF shards (--native)";
+                return false;
+            }
+            const strata::GgufFile* file = nullptr;
+            const strata::TensorInfo* t = gguf_tensor(w.name, file);
+            if (t == nullptr) {
+                if (err.empty()) err = w.name + ": not in the GGUF shards, so its halves cannot be dequantized";
+                return false;
+            }
+            const uint64_t rows_total = (uint64_t) (w.rows_lead + w.rows_trail);
+            int block_elems = 0, block_bytes = 0;
+            if (t->shape.size() != 2 || t->shape[0] != (uint64_t) w.ne0 || t->shape[1] != rows_total ||
+                !strata::block_geometry(t->type, block_elems, block_bytes) || block_elems <= 0 || block_bytes <= 0 ||
+                w.ne0 % block_elems != 0) {
+                err = w.name + ": the GGUF tensor is not the fused shape of whole blocks";
+                return false;
+            }
+            const uint64_t blocks = (uint64_t) w.ne0 / (uint64_t) block_elems * rows_total;
+            const uint64_t need = blocks * (uint64_t) block_bytes;
+            const uint64_t payload = file->file_size() - file->data_start();
+            if (t->offset > payload || need > payload - t->offset) {
+                err = w.name + ": the GGUF payload is truncated";
+                return false;
+            }
+            const uint8_t* src = file->tensor_data(*t);
+            std::vector<float> values((size_t) ((uint64_t) w.ne0 * rows_total));
+            for (uint64_t blk = 0; blk < blocks; ++blk) {
+                if (!dequant_block(t->type, src + blk * (uint64_t) block_bytes,
+                                   values.data() + blk * (uint64_t) block_elems, block_elems)) {
+                    err = w.name + ": no reference dequantizer for GGUF type " + t->type_name();
+                    return false;
+                }
+            }
+            std::vector<uint16_t> bf16(values.size());
+            for (size_t i = 0; i < values.size(); ++i) bf16[i] = bf16_of(values[i]);
+            uint8_t* dst = copies + w.slice;
+            if (cudaMemcpy(dst, bf16.data(), bf16.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "fused views: cudaMemcpy of the BF16 copy of " + w.name + " failed";
+                return false;
+            }
+            for (WeightRef* v : {&a, &b}) {
+                v->kind = WeightKind::Bf16InF32;
+                v->bytes = (uint64_t) v->elements * 2;
+                v->code_bits = 0;
+                v->code_bias = 0;
+                v->group_elems = 0;
+                v->codebook_iq4nl = false;
+                v->has_offset = false;
+                v->codes_bytes = 0;
+                v->scales_bytes = 0;
+                v->offset_bytes = 0;
+                v->scales_fp16 = false;
+                v->act_kind = 0;
+                v->resident = true;
+            }
+            a.data = dst;
+            b.data = dst + (uint64_t) w.rows_lead * (uint64_t) w.ne0 * 2;
+        } else {
+            // ---- the halves the GDN kernels read natively.  `native_mmvq` / `native_proj` take (type, data, n_in,
+            //      n_out) with no weight stride, so a trailing view is a pointer offset by the leading rows' bytes
+            //      in THAT type's block layout.
+            if (fused.native_data == nullptr && fused.data == nullptr) {
+                err = w.name + ": neither a native GGUF projection nor arena bytes (run with --native)";
+                return false;
+            }
+            if (fused.native_data != nullptr) {
+                int block_elems = 0, block_bytes = 0;
+                if (!strata::kernels::native_mmvq_supported(fused.native_type) ||
+                    !strata::block_geometry((uint32_t) fused.native_type, block_elems, block_bytes) ||
+                    block_elems <= 0 || block_bytes <= 0 || w.ne0 % block_elems != 0) {
+                    err = w.name + ": the native type has no block geometry that divides the row width";
+                    return false;
+                }
+                const uint64_t row_bytes = (uint64_t) w.ne0 / (uint64_t) block_elems * (uint64_t) block_bytes;
+                // the block arithmetic against the kernel's own size for the whole matrix and for each half
+                const uint64_t total = strata::kernels::native_mmvq_weight_bytes(
+                    fused.native_type, (int) w.ne0, (int) (w.rows_lead + w.rows_trail));
+                const uint64_t lead = strata::kernels::native_mmvq_weight_bytes(fused.native_type, (int) w.ne0,
+                                                                               (int) w.rows_lead);
+                const uint64_t trail = strata::kernels::native_mmvq_weight_bytes(fused.native_type, (int) w.ne0,
+                                                                                (int) w.rows_trail);
+                if (total != row_bytes * (uint64_t) (w.rows_lead + w.rows_trail) ||
+                    lead != row_bytes * (uint64_t) w.rows_lead || lead + trail != total) {
+                    err = w.name + ": the native block layout does not split at this row count";
+                    return false;
+                }
+                a.native_data = fused.native_data;
+                b.native_data = (const uint8_t*) fused.native_data + lead;
+            }
+            if (fused.data != nullptr && !split_resident(fused, w.name, w.ne0, w.rows_lead, w.rows_trail, a, b, err))
+                return false;
+        }
+        table_[w.prefix + w.pair->lead] = a;
+        table_[w.prefix + w.pair->trail] = b;
+    }
+    if (copies != nullptr && cudaDeviceSynchronize() != cudaSuccess) {
+        err = "fused views: cudaDeviceSynchronize after the BF16 copies failed";
+        return false;
+    }
+    std::fprintf(stderr, "strata: fused projections: %zu tensors split into their two halves (%.1f MiB of BF16 "
+                         "copies)\n",
+                 todo.size(), (double) pool / 1048576.0);
     return true;
 }
 
