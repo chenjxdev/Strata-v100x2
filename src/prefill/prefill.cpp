@@ -1548,14 +1548,20 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool compact) {
             // this path; `take`'s 256-byte minimum still hands out the slot every buffer takes.
             return {T * K * GUW, 0, 0, 0};
         }
-        return {(mmq_plan().any ? T * K : T) * GUW, T * K * FF,
-                mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), FF)};
+        // MMQ writes whole 64-row tiles and every expert of the group ends in a partial one, so the rows it
+        // writes are the routed T * K plus up to one tile per expert of the group.  Sized for T * K alone, a
+        // chunk that fills the buffers wrote past its GU / H: the region the halves share is the max of the
+        // four sets, so the MoE half had no slack, and the prompt's later layers read what the overflow wrote.
+        // (An engine that never ran MMQ keeps one row a token.)
+        const int64_t rows = mmq_plan().any ? (int64_t) T * K + (int64_t) MMQ_GROUP * fused::kTileRows : (int64_t) T;
+        return {rows * GUW, rows * FF, mmq::q8_bytes(rows, N), mmq::q8_bytes(rows, FF)};
     }
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
-    return {std::max<size_t>(ts * K * GUW, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max<size_t>(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
-            std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
-            mmq::q8_bytes((int64_t) (ts * K), FF)};
+    const int64_t ts_rows = (int64_t) ts * K + (int64_t) MMQ_GROUP * fused::kTileRows;   // the tiles, as above
+    return {std::max<size_t>(ts_rows * GUW, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
+            std::max<size_t>(ts_rows * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
+            std::max(mmq::q8_bytes(ts_rows, N), fused::act_bytes((int64_t) T, N)),
+            mmq::q8_bytes(ts_rows, FF)};
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool compact) {
     const MmqPlan& mp = mmq_plan();
