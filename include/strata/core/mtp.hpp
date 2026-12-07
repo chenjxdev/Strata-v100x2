@@ -246,6 +246,13 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    /// experts.bin in the block's own GGUF formats (tools/mtp_rt_qwen4.py --native-experts writes
+    /// `<dir>/experts_native.txt` with `gu_type d_type`): the native grouped kernel reads them, the Q2_0 blob
+    /// layout (`strata::kernels::cpu::BLOB`) is used when the marker is absent - the Flash-Next path, unchanged.
+    int nat_gu_ = -1, nat_d_ = -1;
+    uint64_t blob_bytes_ = 0;        ///< one expert's bytes in experts.bin
+    uint8_t* nat_xq_ = nullptr;      ///< the MoE input's q8_1 image for the native grouped kernel
+    void* nat_scratch_ = nullptr;
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
