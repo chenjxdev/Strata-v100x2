@@ -31,7 +31,8 @@ template<class T> struct Device {
 };
 
 int run() {
-    constexpr int N = 2560, F = 640, rows = 10, capacity = rows + 2;
+    constexpr auto geometry = strata::core::kCompiledGeometry;
+    constexpr int N = geometry.n_embd, F = geometry.n_ff, rows = 10, capacity = rows + 2;
     constexpr std::array<int, 3> offsets{0, 2, 7}, counts{2, 5, 3};
     std::vector<uint16_t> x(capacity * N);
     std::array<std::vector<uint16_t>, 3> wgu, wd;

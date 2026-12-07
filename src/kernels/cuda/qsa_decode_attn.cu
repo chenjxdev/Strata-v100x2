@@ -320,8 +320,8 @@ __global__ void __launch_bounds__(DRAFT_THREADS) qsa_draft_chunk(QsaDraftArgs a)
         __syncthreads();
     }
     if (lane == 0) {
-        if (warp < 8) { part_m[slot * G + warp] = m_run[0]; part_l[slot * G + warp] = l_run[0]; }
-        if (warp < 4) { part_m[slot * G + warp + 8] = m_run[1]; part_l[slot * G + warp + 8] = l_run[1]; }
+        if (warp < G) { part_m[slot * G + warp] = m_run[0]; part_l[slot * G + warp] = l_run[0]; }
+        if (warp + 8 < G) { part_m[slot * G + warp + 8] = m_run[1]; part_l[slot * G + warp + 8] = l_run[1]; }
     }
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -838,16 +838,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
-        const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
-        const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
-        const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
-        const float pr_all[12] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w,
-                                  p2.x, p2.y, p2.z, p2.w};
-        float pr[G];
 #pragma unroll
-        for (int h = 0; h < G; ++h) pr[h] = pr_all[h];
-#pragma unroll
-        for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
+        for (int h = 0; h < G; h += 4) {
+            const float4 p = *reinterpret_cast<const float4*>(&spt[c][h]);
+            acc[h]     = fmaf(p.x, v, acc[h]);
+            acc[h + 1] = fmaf(p.y, v, acc[h + 1]);
+            acc[h + 2] = fmaf(p.z, v, acc[h + 2]);
+            acc[h + 3] = fmaf(p.w, v, acc[h + 3]);
+        }
     }
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
