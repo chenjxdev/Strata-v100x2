@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on a Tesla V100 (q4_lite, GGUF)
+# Qwen4-35B-A3B on two Tesla V100s (q4_lite, GGUF)
 
 Qwen4-35B-A3B is the first published model at the shape the engine calls `q4_lite`: hidden 2048, 40 layers
 in ten groups of three Gated DeltaNet layers and one Qwen Sparse Attention layer, 256 routed experts with 8
@@ -6,8 +6,8 @@ active plus one shared, expert width 512, four hyper-connection streams with ran
 ("engram") table read as the per-layer embedding. The engine has the shape
 (`include/strata/core/geometries/q4_lite.hpp`); the published Unsloth GGUF needs one conversion first.
 
-This page is the recipe that ran on one Tesla V100-PCIE-16GB at PCIe 3.0 x4, and what it measured. It is a
-speed and correctness smoke check, not a quality benchmark.
+The launch profile uses two 16 GB V100s and Unsloth UD-Q4_K_XL with MTP. The original single-card
+measurements are included at the end for reference.
 
 ## Build
 
@@ -28,7 +28,7 @@ Flash-Next's and is unchanged.
 ```sh
 # 1. the 40-block trunk view (drops blk.40 and the engram table; splits the merged tensors)
 python tools/qwen4_split_gguf.py \
-    --gguf Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+    --gguf Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
     --out  qwen4-35b-a3b-trunk40.gguf
 
 # 2. the native pack (dense weights, tokenizer, expert table; the expert bytes stay in the GGUF)
@@ -45,34 +45,54 @@ python tools/make_profile.py --no-base --n-layer 40 --n-expert 256 routes.bin --
 `--ple-gguf` points at shard 2 (the file that holds `per_layer_token_embd.weight`), and
 `--native-dense-gguf` names the trunk view.
 
-The optional MTP sidecar (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`) converts with
-`python tools/mtp_qwen4_rt.py --gguf ... --out mtp/rt --expert-q2-0` (it fits the V100 fork's drafter
-loader; the 8-bit dense tensors and Q2_0 experts are 1.3 GiB). On this card it measured slower than no
-drafting (see Limits), so it is not in the profile below.
+The dual-card profile expects a runtime MTP pack at the path passed to `--mtp`. The GGUF sidecar
+can be converted with [`tools/mtp_qwen4_rt.py`](../tools/mtp_qwen4_rt.py). Set `tokenizer` to the
+tokenizer directory for the same model.
 
-## Run
+## Start Qwen4-35B-A3B
 
-Start the server with `docs/qwen4-35b-a3b-v100.json` (paths and the API key are the only edits needed):
-
-```sh
-python -m serve.server --engine strata --config docs/qwen4-35b-a3b-v100.json --port 8092
-```
-
-The profile reads prompts through the decode windows (`--short-read 32768`); see Limits for why. The
-chat template and the tokenizer are the pack's (`qwen4` pre-tokenizer, 248,320-token vocabulary).
-
-### Two V100s with MTP
-
-Use [the dual-V100 profile](qwen4-35b-a3b-v100-x2.json) for UD-Q4_K_XL with two 16 GB cards.
-Set the model paths and GPU indices for your host. The profile splits at layer 20 and uses FP16 KV
-with `--prefill-pipe 1536`. Set `STRATA_API_KEY` for the configured LAN bind and start from the
-repository root:
+Set the model paths and GPU indices in [the dual-V100 profile](qwen4-35b-a3b-v100-x2.json) and set
+`STRATA_API_KEY` for the configured LAN bind. The tested host uses GPU 1 for layers 0–19 and GPU 2
+for layers 20–39. From the repository root, run
 
 ```sh
-python -m serve.server --engine strata --config docs/qwen4-35b-a3b-v100-x2.json --port 8080
+./scripts/start-strata-qwen4-35b.sh
 ```
 
-## Measured
+## Dual-V100 prefill tuning
+
+Commit [`7072bb20d`](https://github.com/chenjxdev/Strata-v100x2/commit/7072bb20d32992c0b4c78eabf0e301575e6427b9)
+fixed the q4_lite batched path's attention and expert dimensions, including the FP16 expert
+fallback. Qwen4-35B-A3B uses 16 query heads and 512-wide experts. The earlier code used Flash-Next
+dimensions in parts of that path, which could produce incorrect replies or non-finite logits.
+
+The measurements used the repaired binary, the same pair of V100s with the layer split at 20,
+`--prefill 3072`, FP16 KV, `--kv-resident 20480`, and MTP with `--mtp-max-t 3`.
+Each measurement read 31,538 tokens with zero prefix reuse, and both runs at each setting
+returned `56` to the final question, “What is 7 multiplied by 8?”
+
+| `--prefill-pipe` | Planned chunk size | Cold prefill samples (tok/s) | Mean (tok/s) |
+| --- | ---: | ---: | ---: |
+| `2` | 512 tokens, about 62 chunks | 1,383.6 / 1,390.1 | 1,386.9 |
+| `1536` | 3,072 tokens, about 11 chunks | 3,488.5 / 3,507.8 | 3,498.2 |
+
+[The planner](../src/prefill/prefill.cpp#L2609-L2677) treats values above 1 as `b/a`, the fixed
+cost of processing one chunk expressed in units of per-token compute. Both settings ran a
+two-stage pipeline. The higher estimate selected larger chunks for these long prompts and
+reduced repeated expert transfers, dequantization, and hand-offs. The planner also considers
+the buffer limit and prompt length, so different workloads can select different chunk sizes.
+
+Compare settings with the same build, GPU order, KV format and MTP configuration. Put a unique
+prefix on each benchmark request and confirm `0 reused` in the engine log. Measure the prompt
+read separately from token generation. Keep a short marker-recall test and a long prompt with
+a question at the end in the comparison so a faster run also has to produce the expected answer.
+
+The deployed setting passed both marker phrasings in all nine requests and correctly answered
+the 31K context test. A replay of the original 35,862-token ZCode request read its prompt at
+3,159.4 tok/s with zero prefix reuse. Replay checks also verified that responses addressed the
+HTML attachment and that the streamed response completed.
+
+## Historical single-card measurements
 
 One Tesla V100-PCIE-16GB at PCIe 3.0 x4, Unsloth UD-Q4_K_S, 32K context, int8 KV, the engram table
 locked in RAM, `--short-read 32768`, thinking off, temperature 0. Single runs, not medians.
@@ -101,7 +121,7 @@ The four numbers are the three short chats and the 1.3K-token agent turn, in tok
 | `STRATA_POOL_DEP=1` (on top of HC) | 66.2 / 73.5 / 73.7 / 68.1 | 66.5 / 73.7 / 73.0 / 68.4 | not kept: within the run-to-run noise |
 | expert profile: uniform vs traced from `--dump-routing` | first request 56.7 decode / 120.4 read | first request 66.7 / 156.2; later turns +3-7 % | kept: a low-diversity workload's traces place the hot experts before the first turn |
 
-`STRATA_HC_V100=1` and `STRATA_QFUSE=1` are in the shipped config.
+`STRATA_HC_V100=1` and `STRATA_QFUSE=1` are in the single-card experiment config.
 
 ### Where a decode window goes
 
@@ -116,20 +136,20 @@ tensor-core experts, DFlash2 speculative decode and compiled graphs. On one 16 G
 part is the q4_opt family: `STRATA_QFUSE` (on, +7-36 %), then the fused 256x8 router and the 2048-wide BF16
 GEMV unrolls, which are not in this fork yet. The TP4 graph work does not transfer.
 
-## Limits of the original single-card measurements
+### Limits of the original single-card measurements
 
 The original build produced non-finite logits in the batched prompt path (the default, or
 `--short-read 0`). The single-card measurements used the decode-window path at about 170-220 tok/s.
 The dual-V100 profile uses the repaired batched prompt path.
 
-- **MTP is off in the profile.** The Q2_0 drafter loads and drafts, but its VRAM takes 759 expert slots
+- **The single-card experiment ran with MTP off.** The Q2_0 drafter loads and drafts, but its VRAM takes 759 expert slots
   from the cache and the net decode is slower (45.5 against 58.5 tok/s). A larger card or a pruned drafter
   could change that; it was not measured here.
 - **Vision is not enabled.** `mmproj-F16.gguf` is downloaded, but the fork's 0.1.45 `strata-vision` reader
   has not been validated with Qwen4's `qwen3vl_merger` projector. Text only.
 - The link is PCIe 3.0 x4 (2.9 GB/s measured); the expert streaming share and the prefill rates are for
   that link. A x16 slot will read prompts faster.
-- The model's own sampling defaults are in the config (temperature 1.0, top_p 0.95, top_k 20); the
+- The single-card experiment used the model's sampling defaults (temperature 1.0, top_p 0.95, top_k 20); the
   reasoning level is `low` there and can be changed per request (`off`, `low`, `high`, `xhigh`).
 
 ## What changed
