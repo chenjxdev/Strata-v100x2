@@ -1231,13 +1231,29 @@ if (strata::kernels::fuse_decode()) {
 #endif
 if (!idx_pair)
     project_bf16(x, b.x_bf16, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, false, stream);
-// ---- 4. K and V, in Q8_K, then norm and rotate K only
-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
-// k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
-// artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
-// and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+// ---- 4. Project K and V, then norm and rotate K only.
+SForm f_o, f_q;
+    Planes p_o, p_q;
+    const std::string out_name = v.name("attn_output.weight"), query_name = v.name("attn_q.weight");
+    if (!sform_of(*w_attno, f_o, out_name, err) || !plane_ptrs(*w_attno, out_name, p_o, err) ||
+        !sform_of(*w_attnq, f_q, query_name, err) || !plane_ptrs(*w_attnq, query_name, p_q, err)) return false;
+    const int64_t kv_width = g.n_head_kv * g.head_dim;
+    auto kv_proj = [&](const WeightRef& w, float* out, const char* suffix, bool reuse_q8_1) {
+        const std::string name = v.name(suffix);
+        if (w.kind == WeightKind::Bf16InF32 && w.data) {
+            project_bf16(x, b.x_bf16, (const uint16_t*) w.data, out, g.n_embd, kv_width, false, stream);
+            return true;
+        }
+        SForm form;
+        Planes planes;
+        return sform_of(w, form, name, err) && plane_ptrs(w, name, planes, err) &&
+               gemv_quantized(w, planes, form, b.x_q8_0, b.x_q8k, out, g.n_embd, kv_width,
+                              name, stream, err, x, reuse_q8_1);
+    };
+    if (!kv_proj(*w_attnk, b.kcur, "attn_k.weight", false) ||
+        !kv_proj(*w_attnv, b.vcur, "attn_v.weight", w_attnk->native_data && w_attnv->native_data)) return false;
+    dump_slot(dump, g, layer, b.vcur, (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,
+              (uint64_t) kv_width, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
