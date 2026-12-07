@@ -61,6 +61,17 @@ python -m serve.server --engine strata --config docs/qwen4-35b-a3b-v100.json --p
 The profile reads prompts through the decode windows (`--short-read 32768`); see Limits for why. The
 chat template and the tokenizer are the pack's (`qwen4` pre-tokenizer, 248,320-token vocabulary).
 
+### Two V100s with MTP
+
+Use [the dual-V100 profile](qwen4-35b-a3b-v100-x2.json) for UD-Q4_K_XL with two 16 GB cards.
+Set the model paths and GPU indices for your host. The profile splits at layer 20 and uses FP16 KV
+with `--prefill-pipe 1536`. Set `STRATA_API_KEY` for the configured LAN bind and start from the
+repository root:
+
+```sh
+python -m serve.server --engine strata --config docs/qwen4-35b-a3b-v100-x2.json --port 8080
+```
+
 ## Measured
 
 One Tesla V100-PCIE-16GB at PCIe 3.0 x4, Unsloth UD-Q4_K_S, 32K context, int8 KV, the engram table
@@ -105,15 +116,11 @@ tensor-core experts, DFlash2 speculative decode and compiled graphs. On one 16 G
 part is the q4_opt family: `STRATA_QFUSE` (on, +7-36 %), then the fused 256x8 router and the 2048-wide BF16
 GEMV unrolls, which are not in this fork yet. The TP4 graph work does not transfer.
 
-## Limits
+## Limits of the original single-card measurements
 
-**The batched prompt path is not correct at this shape yet.** Reading a prompt through it (the default,
-or `--short-read 0`) produces non-finite logits from the first window; the decode-window path is correct
-and is what the numbers above use. This is a forward-pass bug in the prompt QSA/GDN/MoE kernels at the
-q4_lite geometry, not a settings problem; it is not fixed by `--kv fp16`, `--prefill 64`,
-`STRATA_SM70_PERF=0`, `STRATA_PREFILL_CPU_SHARE=0`, or a serial GDN recurrence. Prompt reads therefore
-cost what the decode windows cost: about 170-220 tok/s on this card, against a batched read that would be
-several times faster once the path is fixed.
+The original build produced non-finite logits in the batched prompt path (the default, or
+`--short-read 0`). The single-card measurements used the decode-window path at about 170-220 tok/s.
+The dual-V100 profile uses the repaired batched prompt path.
 
 - **MTP is off in the profile.** The Q2_0 drafter loads and drafts, but its VRAM takes 759 expert slots
   from the cache and the net decode is slower (45.5 against 58.5 tok/s). A larger card or a pruned drafter
