@@ -1489,21 +1489,12 @@ print(r.choices[0].message.content)
   This is separate from `tool_call_recovery`: a sentence such as "Let me look at the file" is not a tool call.
   The continuation lets the model produce an answer or a call; it does not guess a tool name or arguments from
   that sentence. It does not retry a normal answer that merely promises more work.
-- **An action preamble with no tool call (opt-in).** `"tool_call_continuation": true` handles a narrower kind of
-  early stop in the visible answer: an immediate action preamble ending in a colon, such as "Writing minimal
-  and validating immediately:", or an explicit first-person action promise ending in a period, such as
-  "Let me verify properly and add the `--lr-floor` flag." Inline code naming a flag or path is allowed.
-  Concrete actions include checking, verifying, looking, copying and rewriting. A bare instruction ending
-  in a period, such as "Check the logs.", is not enough. With tools available, no call already started,
-  and room for at least 64 more tokens after the opening, the server opens the native tool envelope and
-  continues once within the same request.
-  The model supplies the tool and arguments (the normal required-tool opening names it when only one is available).
-  This is a heuristic, not proof of intent: it can mistake prose for an action. Leave it off when that trade-off
-  is not wanted. Known code fences, quoted examples, negative or conditional phrases, ordinary final answers,
-  requests with stop strings, token-limited turns and cancellations do not trigger it. The extra call is buffered
-  until complete, so an interrupted attempt is not announced as an executable call.
-  `/api-monitor` shows **Action-preamble continuations**; `/metrics` counts attempts in
-  `totals.tool_call_continuations`, not successful tool executions. Counts reset on server restart.
+- **An unfinished streamed tool call (opt-in).** With `"tool_call_continuation": true`, a native EOS
+  inside an already announced tool call allows one continuation within the same output-token limit.
+  The engine resumes from the emitted token prefix and the parser preserves the call ID and arguments.
+  The per-request termination record reports the engine's finish reason, observed stop token ID,
+  stop-sequence match, parser state and open tool count. It records neither prompt text nor tool arguments.
+  `/metrics` counts attempts in `totals.tool_call_continuations`.
   This does not validate generated source code, finish the agent's task, or restart an already completed client turn.
 - **A reply stuck on one token is ended (0.1.39, #606).** When a reply repeats the same token 256 times in a row, the
   server ends it there with `finish_reason` `"length"` and says so in its window: a model in a loop, or a broken
