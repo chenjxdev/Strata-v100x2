@@ -177,6 +177,10 @@ INT8 KV 常驻 49152 token。在 CUDA sm_70 上，`STRATA_SELECT_SIMT=1`
 启用 QSA 的 SIMT 打分路径，`STRATA_SPLIT_MTP_BATCH=1` 在第二张卡上批量生成
 草稿 K/V。
 
+[双卡启动脚本](../../scripts/start-strata-nvfp4-gptq-2gpu12.sh)默认加载内置的
+Flash 控制向量，在第 4–44 层分别做强度为 1.0 的投影。单次请求可传
+`"experimental_speed_projection": false` 关闭，也可用这个请求参数复测下面的原模型数据。
+
 对照使用配对的冷提示，前缀复用为零。每组的基线和优化配置均返回预期答案。
 
 | 提示 token 数 | 基线 prefill（tok/s） | 优化后 prefill（tok/s） | 提升 |

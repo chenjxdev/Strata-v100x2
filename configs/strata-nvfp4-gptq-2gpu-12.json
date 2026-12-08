@@ -38,7 +38,16 @@
     "--ple-io",
     "ram",
     "--expert-profile-save",
-    "/home/chenjx/.local/share/strata/install/strata-flash-nvfp4-workload-profile.bin"
+    "/home/chenjx/.local/share/strata/install/strata-flash-nvfp4-workload-profile.bin",
+    "--control-vector-scaled",
+    "/home/chenjx/strata-main/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0",
+    "--control-vector-layer-range",
+    "4",
+    "44",
+    "--cvec-mode",
+    "project",
+    "--cvec-dir",
+    "per-layer"
   ],
   "cwd": "/home/chenjx/.local/share/strata/terminal/0.1.49.2",
   "tokenizer": "/data/models/qwen38-flashnext-nvfp4-gptq/pack/tokenizer",
@@ -80,5 +89,8 @@
   "host": "0.0.0.0",
   "draft_vocab": "cjk",
   "open_browser": false,
-  "mtp": true
+  "mtp": true,
+  "sampling": {
+    "experimental_speed_projection": true
+  }
 }

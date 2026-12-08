@@ -486,6 +486,11 @@ Qwen3.8 Flash Next NVFP4 GPTQ model with a 262144-token context, layer split at
 `STRATA_SELECT_SIMT=1` selects the SIMT QSA scorer and
 `STRATA_SPLIT_MTP_BATCH=1` batches draft K/V generation on the second GPU.
 
+The [dual-GPU launcher](../scripts/start-strata-nvfp4-gptq-2gpu12.sh) loads the
+bundled Flash control vector by default. It projects each layer's direction
+with scale 1.0 on layers 4–44. Send `"experimental_speed_projection": false`
+to disable it for a request or to reproduce the stock-model measurements below.
+
 Paired cold prompts used zero prefix reuse. Both configurations returned the
 expected answer on each pair.
 
