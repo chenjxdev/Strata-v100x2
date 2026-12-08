@@ -182,67 +182,6 @@ ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thin
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 
-_TOOL_ACTIONS = frozenset((
-    "write writing rewrite rewriting read reading run running check checking inspect inspecting "
-    "edit editing update updating apply applying validate validating verify verifying look looking "
-    "copy copying move moving save saving execute executing promote promoting"
-).split())
-_TOOL_TASKS = frozenset((
-    "command commands copy copies check checks test tests validation edit edits update updates "
-    "rewrite read write move save execution"
-).split())
-# An explicit first-person promise of work is the only shape allowed to end in a period: "Let me verify ... flag."
-# A bare imperative ("Check the logs for errors.") or a statement is a possible final answer, so it needs the colon.
-_TOOL_INTENT = re.compile(r"^(?:I will|I'll|I am going to|I'm going to|I am|I'm|Let me)\s+", re.I)
-# Inline code naming a flag, path or value is part of an action sentence ("add the `--lr-floor` flag"). Fenced blocks
-# are rejected above; an unpaired backtick still reads as quoted material.
-_INLINE_CODE = re.compile(r"`[^`\n]{1,120}`")
-_ZH_TOOL_ACTION = re.compile(
-    r"^(?:我(?:们)?)?(?:现在|接下来|这就|马上|立即)[，,\s]*"
-    r"(?:开始)?(?:写(?:入|出)?|保存|修改|编辑|创建|更新|读取|检查|运行|执行|验证).{1,100}$"
-    r"|^这次(?:一口气)?把.{1,100}(?:全|都)?做完再停$"
-)
-
-
-def _ends_in_tool_preamble(text: str) -> bool:
-    """A narrow action preamble, not a final answer or a quoted example. Only used by the opt-in continuation."""
-    if "```" in text or "~~~" in text:
-        return False
-    tail = text[-512:]
-    if re.search(r"\b(?:example|quoted|format)\b", tail, re.I):
-        return False
-    tail = _INLINE_CODE.sub(" ", tail).replace("**", "").rstrip("*_").rstrip()
-    if not tail or "`" in tail:
-        return False
-    if tail.endswith(("。", "：", ":", ".")) and re.search(r"[\u4e00-\u9fff]", tail):
-        phrase = re.split(r"[。！？：\n]|[—–]{2,}|[.!?]\s+", tail[:-1])[-1].strip()
-        if (_ZH_TOOL_ACTION.fullmatch(phrase) and not re.search(r'示例|例如', tail)
-                and not re.search(r'[“”「」"〉》>]|如果|除非|能否|是否|等你|批准|确认后|不要|不会|不能', phrase)):
-            return True
-    # A colon is the strongest opening; a period only counts with the explicit first-person promise below.
-    colon = tail.endswith(":")
-    if not colon and not tail.endswith("."):
-        return False
-    # Examine the final sentence/line, not earlier rationale. Dots inside file names are not sentence boundaries.
-    phrase = re.split(r"[.!?]\s+|\n", tail[:-1])[-1].strip()
-    if len(phrase) > 256 or not re.match(r"[a-z]", phrase, re.I):
-        return False
-    if re.search(r"[\">]|\b(?:if|not|never|could|would|should|cannot|is|are|was|were)\b|"
-                 r"\b(?:don't|won't|can't)\b", phrase, re.I):
-        return False
-    phrase = re.sub(r"^(?:first|next|now)[, ]+\s*", "", phrase, flags=re.I)
-    intent = _TOOL_INTENT.match(phrase) is not None
-    if not (colon or intent):
-        return False
-    phrase = _TOOL_INTENT.sub("", phrase, count=1).strip()
-    words = re.findall(r"[a-z]+(?:'[a-z]+)?", phrase.lower())
-    if not words:
-        return False
-    if words[0] in ("do", "doing"):
-        # "Doing well:" is not a tool action. A light verb must name a concrete operation as well.
-        return bool(_TOOL_TASKS.intersection(words[1:]))
-    return words[0] in _TOOL_ACTIONS
-
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -3730,7 +3669,7 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
-        self.tool_call_continuation = False           # opt-in: one tool opening after an abandoned action preamble
+        self.tool_call_continuation = False           # opt-in: resume an unfinished native call once
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -5343,6 +5282,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+        stop_token_id = None
         tool_continuation = None                      # at most one continuation per request
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
@@ -5467,6 +5407,7 @@ class Service:
                         yield "event", ev
                     while True:
                         held = list(prompt)          # the engine's live after this pass (its prompt plus what it yields)
+                        stop_token_id = None
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
@@ -5500,6 +5441,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
+                                    stop_token_id = t
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
@@ -5654,41 +5596,19 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
-                        if (self.tool_call_continuation and tool_continuation is None and tools
-                                and isinstance(parser, OutputParser) and finish == "stop" and seg
-                                and not parser.pending and not detok.pending() and stops is None
-                                and not cancel.is_set() and not opens and not wrap):
-                            extra, continuation = [], None
-                            if announced and parser.state == "call" and function_end(parser.buf) < 0:
-                                # Preserve the streamed call ID and arguments. Discard the stop token only.
-                                continuation = "unfinished_call"
-                            elif (not calls and not announced and parser.state == "content" and not parser.buf
-                                  and _ends_in_tool_preamble("".join(answer))):
-                                extra = self.tok.encode("\n\n" + forced_call("required", tools), parse_special=True)
-                                continuation = "action_preamble"
-                            if continuation and max_new - n - len(extra) >= 64:
-                                if extra:
-                                    # A newly opened call is emitted only if it completes.
-                                    parser.stream_tools = False
-                                tool_continuation = continuation
+                        if (self.tool_call_continuation and finish == "stop" and stop_token_id is not None
+                                and (stops is None or stops.hit is None) and not cancel.is_set()
+                                and isinstance(parser, OutputParser) and announced and parser.state == "call"
+                                and not detok.pending() and function_end(parser.buf) < 0):
+                            # The call is already on the wire. Resume its exact token prefix without the EOS.
+                            finish = "length"
+                            if tool_continuation is None and seg and n < max_new:
+                                tool_continuation = "unfinished_call"
                                 with self.status_lock:
                                     self.totals["tool_call_continuations"] = self.totals.get("tool_call_continuations", 0) + 1
-                                print(f"[strata] continuing a tool call once ({continuation}, request {request_id})",
-                                      flush=True)
-                                for t in extra:
-                                    n += 1
-                                    raw_ids.append(t)
-                                    evs = cut(parser.feed(detok.push(t)))
-                                    collect_reply(evs, answer, calls, announced)
-                                    self._note(n, evs, st, rate)
-                                    for ev in evs:
-                                        yield "event", ev
-                                prompt = prompt + seg + extra
-                                finish = "length"
+                                print(f"[strata] continuing unfinished tool call for request {request_id}", flush=True)
+                                prompt = prompt + seg
                                 continue
-                        if (tool_continuation and finish == "stop" and parser.state == "call"
-                                and function_end(parser.buf) < 0):
-                            finish = "length"   # an interrupted call must not look like a finished turn
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
@@ -5758,7 +5678,16 @@ class Service:
                             seen = prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read
                             ft = st.get("first_token")
                             ttft_ms = round((ft - started) * 1000, 1) if ft and started else None
+                            termination = {
+                                "engine_finish": last.get("finish"),
+                                "stop_token_id": stop_token_id,
+                                "stop_sequence_matched": stops is not None and stops.hit is not None,
+                                "parser_state": parser.state,
+                                "open_tool_calls": len(announced),
+                                "output_guard": "repeat_token" if repeated else "reasoning_loop" if looped else None,
+                            }
                             self.history.append({
+                                "termination": termination,
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
@@ -5806,6 +5735,8 @@ class Service:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
+                            print(f"[strata] request {request_id} termination: "
+                                  f"{json.dumps(termination, separators=(',', ':'))}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
