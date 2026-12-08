@@ -61,7 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
+                            forced_call, function_end, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             strip_reasoning, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -197,6 +197,11 @@ _TOOL_INTENT = re.compile(r"^(?:I will|I'll|I am going to|I'm going to|I am|I'm|
 # Inline code naming a flag, path or value is part of an action sentence ("add the `--lr-floor` flag"). Fenced blocks
 # are rejected above; an unpaired backtick still reads as quoted material.
 _INLINE_CODE = re.compile(r"`[^`\n]{1,120}`")
+_ZH_TOOL_ACTION = re.compile(
+    r"^(?:我(?:们)?)?(?:现在|接下来|这就|马上|立即)[，,\s]*"
+    r"(?:开始)?(?:写(?:入|出)?|保存|修改|编辑|创建|更新|读取|检查|运行|执行|验证).{1,100}$"
+    r"|^这次(?:一口气)?把.{1,100}(?:全|都)?做完再停$"
+)
 
 
 def _ends_in_tool_preamble(text: str) -> bool:
@@ -209,6 +214,11 @@ def _ends_in_tool_preamble(text: str) -> bool:
     tail = _INLINE_CODE.sub(" ", tail).replace("**", "").rstrip("*_").rstrip()
     if not tail or "`" in tail:
         return False
+    if tail.endswith(("。", "：", ":", ".")) and re.search(r"[\u4e00-\u9fff]", tail):
+        phrase = re.split(r"[。！？：\n]|[—–]{2,}|[.!?]\s+", tail[:-1])[-1].strip()
+        if (_ZH_TOOL_ACTION.fullmatch(phrase) and not re.search(r'示例|例如', tail)
+                and not re.search(r'[“”「」"〉》>]|如果|除非|能否|是否|等你|批准|确认后|不要|不会|不能', phrase)):
+            return True
     # A colon is the strongest opening; a period only counts with the explicit first-person promise below.
     colon = tail.endswith(":")
     if not colon and not tail.endswith("."):
@@ -5333,7 +5343,7 @@ class Service:
             opening, force = parser.feed(force), None
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        tool_continued = False                        # never more than one action-preamble continuation per request
+        tool_continuation = None                      # at most one continuation per request
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
@@ -5341,6 +5351,7 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         answer, calls, announced = [], [], set()        # this reply's content and its completed tool calls
+        collect_reply(opening, answer, calls, announced)
         held = list(ids)                                # the tokens the engine holds after this request
         tail_events, warm_emb = [], False               # parser.finish()'s events; whether the warm owns the .sve
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -5642,23 +5653,27 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
-                        if (self.tool_call_continuation and not tool_continued and tools and finish == "stop"
-                                and not calls and not announced and parser.state == "content"
-                                and not parser.buf and not parser.pending
-                                and not detok.pending() and stops is None and not cancel.is_set()
-                                and _ends_in_tool_preamble("".join(answer))):
-                            # The model ended after announcing an immediate action. Open the native tool envelope
-                            # once; the model still writes the tool and its arguments. Nothing is inferred from prose.
-                            extra = self.tok.encode("\n\n" + forced_call("required", tools), parse_special=True)
-                            if max_new - n - len(extra) >= 64:
-                                # Recovery must not announce an incomplete call to the client. Ordinary model calls
-                                # still stream their arguments; this extra attempt is delivered only when complete.
-                                parser.stream_tools = False
-                                tool_continued = True
+                        if (self.tool_call_continuation and tool_continuation is None and tools
+                                and isinstance(parser, OutputParser) and finish == "stop" and seg
+                                and not parser.pending and not detok.pending() and stops is None
+                                and not cancel.is_set() and not opens and not wrap):
+                            extra, continuation = [], None
+                            if announced and parser.state == "call" and function_end(parser.buf) < 0:
+                                # Preserve the streamed call ID and arguments. Discard the stop token only.
+                                continuation = "unfinished_call"
+                            elif (not calls and not announced and parser.state == "content" and not parser.buf
+                                  and _ends_in_tool_preamble("".join(answer))):
+                                extra = self.tok.encode("\n\n" + forced_call("required", tools), parse_special=True)
+                                continuation = "action_preamble"
+                            if continuation and max_new - n - len(extra) >= 64:
+                                if extra:
+                                    # A newly opened call is emitted only if it completes.
+                                    parser.stream_tools = False
+                                tool_continuation = continuation
                                 with self.status_lock:
                                     self.totals["tool_call_continuations"] = self.totals.get("tool_call_continuations", 0) + 1
-                                print("[strata] reply ended on an action preamble without a call: opening a tool "
-                                      "call once and continuing (tool_call_continuation)", flush=True)
+                                print(f"[strata] continuing a tool call once ({continuation}, request {request_id})",
+                                      flush=True)
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
@@ -5670,6 +5685,9 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
+                        if (tool_continuation and finish == "stop" and parser.state == "call"
+                                and function_end(parser.buf) < 0):
+                            finish = "length"   # an interrupted call must not look like a finished turn
                         if not (wrap or opens) or cancel.is_set():
                             break
                         # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
@@ -5749,6 +5767,7 @@ class Service:
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
+                                "tool_call_continuation": tool_continuation,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
