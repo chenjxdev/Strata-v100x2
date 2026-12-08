@@ -64,7 +64,9 @@ class ToolCallContinuation(unittest.TestCase):
                      "Rewriting compact and validating before shipping:",
                      "Reading scripts/check.py now:", SCREENSHOT_PREAMBLE,
                      "Let me look at the val curve again:",
-                     "I'll run the check.", "I am going to verify `result.json`."):
+                     "I'll run the check.", "I am going to verify `result.json`.",
+                     "现在写文件。", "我现在写入文件。", "接下来运行测试：",
+                     "上次把回合结束在“交付完成”状态等你下一步指令了——这次一口气把涂装和开火效果全做完再停。"):
             with self.subTest(text=text):
                 svc, engine, events = self.run_reply(text=text)
                 calls = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_call']
@@ -98,18 +100,36 @@ class ToolCallContinuation(unittest.TestCase):
                      '```text\nWriting minimal and validating immediately:\n```',
                      '> Writing minimal and validating immediately:',
                      '"Writing minimal and validating immediately:"',
-                     'Example:\nWriting minimal and validating immediately:'):
+                     'Example:\nWriting minimal and validating immediately:',
+                     '文件已写完。', '请先写文件。', '现在先解释一下。', '例如：现在写文件。',
+                     '> 现在写文件。', '“现在写文件。”', '等你批准后，我现在写文件。',
+                     '这次一口气把涂装和开火效果全做完再停。已全部完成。'):
             with self.subTest(text=text):
                 self.assertFalse(_ends_in_tool_preamble(text))
                 svc, engine, events = self.run_reply(text=text)
                 self.assertEqual(len(engine.prompts), 1)
 
-    def test_existing_or_unfinished_calls_do_not_trigger_another_call(self):
-        for text in (CALL + '\n' + PREAMBLE, CALL[:-20] + PREAMBLE):
+    def test_completed_call_does_not_trigger_another_call(self):
+        for text in (CALL + '\n' + PREAMBLE, CALL.removesuffix('\n</tool_call>')):
             with self.subTest(text=text):
                 svc, engine, events = self.run_reply(text=text)
                 self.assertEqual(len(engine.prompts), 1)
                 self.assertEqual(svc.totals.get('tool_call_continuations', 0), 0)
+
+    def test_unfinished_call_continues_the_same_id(self):
+        tok = ByteTokenizer()
+        prefix, suffix = CALL.split('health-check')
+        engine = RecordingEngine(tok, [prefix, 'health-check' + suffix])
+        svc = Service(engine, tok, None)
+        svc.tool_call_continuation = True
+        events = list(svc.run(tok.encode('Check'), False, TOOLS, 2048, {}, threading.Event()))
+        started = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_start']
+        calls = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_call']
+        self.assertEqual(len(started), 1)
+        self.assertEqual([(c.id, c.name, c.arguments) for c in calls],
+                         [(started[0].id, 'bash', {'command': 'printf health-check'})])
+        self.assertEqual(engine.prompts[1], engine.prompts[0] + tok.encode(prefix))
+        self.assertEqual(svc.history[-1]['tool_call_continuation'], 'unfinished_call')
 
     def test_no_unbounded_retry_when_continuation_fails(self):
         tok = ByteTokenizer()
@@ -119,13 +139,14 @@ class ToolCallContinuation(unittest.TestCase):
         events = list(svc.run(tok.encode('Check'), False, TOOLS, 2048, {}, threading.Event()))
         self.assertEqual(len(engine.prompts), 2)
         self.assertFalse(any(kind == 'event' and e.kind in ('tool_start', 'tool_call') for kind, e in events))
+        self.assertEqual(events[-1][1]['finish'], 'length')
 
     def test_streamed_and_whole_http_return_model_selected_tool(self):
         for stream in (False, True):
             for choice in ('auto', 'none'):
                 with self.subTest(stream=stream, choice=choice):
                     tok = ByteTokenizer()
-                    engine = RecordingEngine(tok, ['Thought.</think>\n' + SCREENSHOT_PREAMBLE, 'bash>\n' + ARGUMENTS])
+                    engine = RecordingEngine(tok, ['Thought.</think>\n现在写文件。', 'bash>\n' + ARGUMENTS])
                     svc = Service(engine, tok, ChatTemplate(ROOT / 'serve/chat_template.jinja'))
                     svc.tool_call_continuation = True
                     httpd = serve(svc, port=0)
