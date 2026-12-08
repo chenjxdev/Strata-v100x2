@@ -96,10 +96,10 @@ HTML attachment and that the streamed response completed.
 
 The launch profile enables `reasoning_close_retry` and
 `tool_call_continuation`. The server closes an otherwise empty reasoning-only
-reply once. It can also continue a recognized action preamble such as
-`现在写文件。`, or resume an unfinished streamed native tool call with the
-same call ID. The continuation uses the original output limit. A client
-disconnect cancels the request and requires the client to reconnect.
+reply once. If the model emits EOS in an already streamed native tool call,
+it can resume the exact token prefix with the same call ID and original
+output limit. The termination record separates the engine's finish and EOS
+token from request stop strings and unfinished parser states.
 
 ## Historical single-card measurements
 
