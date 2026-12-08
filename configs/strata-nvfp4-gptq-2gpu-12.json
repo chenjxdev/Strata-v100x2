@@ -89,6 +89,8 @@
   "host": "0.0.0.0",
   "draft_vocab": "cjk",
   "open_browser": false,
+  "reasoning_close_retry": true,
+  "tool_call_continuation": true,
   "mtp": true,
   "sampling": {
     "experimental_speed_projection": true
