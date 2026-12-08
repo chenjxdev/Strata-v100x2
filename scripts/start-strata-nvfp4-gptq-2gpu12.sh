@@ -26,10 +26,12 @@ set -uo pipefail
 
 CFG="strata-nvfp4-gptq-2gpu-12"
 BASE="/data/models/start-strata-nvfp4-gptq.sh"
+PROFILE="${HOME}/.local/share/strata/install/$CFG.json"
+SCRIPTS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 case "${1:-start}" in
   start)  exec "$BASE" start "$CFG" ;;
-  stop)   exec "$BASE" stop ;;
-  status) exec "$BASE" status ;;
+  stop)   exec python3 "$SCRIPTS_DIR/strata-profile-process.py" "$PROFILE" --stop ;;
+  status) exec "$BASE" status "$CFG" ;;
   *) echo "用法: $0 {start|stop|status}" >&2; exit 2 ;;
 esac
