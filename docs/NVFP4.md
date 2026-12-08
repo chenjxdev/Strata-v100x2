@@ -500,3 +500,22 @@ expected answer. This run used the tuned profile only. A trial of the 35B
 1,489.7 to 1,032.3 tok/s at about 16K. The Flash profile uses automatic prefill
 sizing. `--expert-profile-save` writes workload observations to a separate file,
 so the startup expert profile can still be used for controlled comparisons.
+
+### Volta NVFP4 down projection experiment
+
+An isolated grouped FP16 path used 128-value K tiles for Flash's
+`[2560, 640]` down projection. On one V100, eight real experts with synthetic
+activations matched dequantize + cuBLAS within 1.74e-7 relative RMS. The timing
+comparison includes activation quantization for W4A8.
+
+| Maximum rows per expert | Grouped FP16 (ms) | Serving W4A8 (ms) |
+| ---: | ---: | ---: |
+| 8 | 0.061 | 0.041 |
+| 16 | 0.062 | 0.047 |
+| 32 | 0.069 | 0.064 |
+| 64 | 0.081 | 0.111 |
+| 129 | 0.165 | 0.238 |
+
+The gain was limited to larger groups in this test. The profile uses W4A8.
+An engine implementation needs to carry the expert scales through the full MoE
+and measure the crossover with real routing distributions.
