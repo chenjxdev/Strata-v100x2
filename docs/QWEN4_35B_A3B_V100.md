@@ -92,6 +92,15 @@ the 31K context test. A replay of the original 35,862-token ZCode request read i
 3,159.4 tok/s with zero prefix reuse. Replay checks also verified that responses addressed the
 HTML attachment and that the streamed response completed.
 
+## Agent tool-call continuation
+
+The launch profile enables `reasoning_close_retry` and
+`tool_call_continuation`. The server closes an otherwise empty reasoning-only
+reply once. It can also continue a recognized action preamble such as
+`现在写文件。`, or resume an unfinished streamed native tool call with the
+same call ID. The continuation uses the original output limit. A client
+disconnect cancels the request and requires the client to reconnect.
+
 ## Historical single-card measurements
 
 One Tesla V100-PCIE-16GB at PCIe 3.0 x4, Unsloth UD-Q4_K_S, 32K context, int8 KV, the engram table

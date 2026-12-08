@@ -51,5 +51,7 @@
     "STRATA_QSA_DRAFT_WIDE": "1"
   },
   "open_browser": false,
+  "reasoning_close_retry": true,
+  "tool_call_continuation": true,
   "mtp": true
 }
