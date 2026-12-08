@@ -131,6 +131,18 @@ class ToolCallContinuation(unittest.TestCase):
         self.assertEqual(engine.prompts[1], engine.prompts[0] + tok.encode(prefix))
         self.assertEqual(svc.history[-1]['tool_call_continuation'], 'unfinished_call')
 
+    def test_call_at_the_end_of_thinking_needs_no_continuation(self):
+        tok = ByteTokenizer()
+        engine = RecordingEngine(tok, [CALL, ARGUMENTS])
+        svc = Service(engine, tok, None)
+        svc.tool_call_recovery = True
+        svc.reasoning_close_retry = True
+        svc.tool_call_continuation = True
+        events = list(svc.run(tok.encode('Check'), True, TOOLS, 2048, {}, threading.Event()))
+        self.assertEqual(len(engine.prompts), 1)
+        calls = [e.call for kind, e in events if kind == 'event' and e.kind == 'tool_call']
+        self.assertEqual([(c.name, c.arguments) for c in calls], [('bash', {'command': 'printf health-check'})])
+
     def test_no_unbounded_retry_when_continuation_fails(self):
         tok = ByteTokenizer()
         engine = RecordingEngine(tok, [PREAMBLE, '', ARGUMENTS])
