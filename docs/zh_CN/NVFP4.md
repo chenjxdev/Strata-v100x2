@@ -168,3 +168,24 @@ checkpoint 里有什么，以及 `tools/nvfp4_local_pack.py` 如何处理它们�
 `python tools/nvfp4_local_pack.py prepare --model <checkpoint> --out <dir>` 运行每一步（setup 就是这么做的）：n-gram 表、稠密 GGUF（不含专家层）、模型包（专家层直接从 checkpoint 写出）和草稿层。除了 102 GB 的下载之外，还需要约 110 GB 的可用磁盘，下载可以在完成后删除。在一台 Threadripper PRO 上、文件位于 NVMe 时，大约花了 12 分钟。
 
 在 RTX PRO 5000 72 GB（Blackwell）上实测，128K 上下文，int8 KV，全部专家在显存里：decode 159 tokens/s（聊天回答的中位数，137-216），4K 提示词 3,981 tokens/s，16K 4,813，32K 4,916（首 token 6.6 s），agent 会话 151 tokens/s；引擎在 72 GB 显存之外还占着 69 GB RAM。对照 Unsloth 的 Q8_0（set v1）：top-1 90.5%，KL 均值 0.085，困惑度 3.95（Q8_0：4.05）。这是一个重训过的模型，所以它与原模型 Q8_0 的差距包含真实的权重变化，而不只是舍入。
+
+## 双 V100 Flash 的 256K prefill
+
+[GPU 1 + 2 启动配置](../../configs/strata-nvfp4-gptq-2gpu-12.json)用于
+Qwen3.8 Flash Next NVFP4 GPTQ。上下文为 262144 token，在第 24 层切分，
+INT8 KV 常驻 49152 token。在 CUDA sm_70 上，`STRATA_SELECT_SIMT=1`
+启用 QSA 的 SIMT 打分路径，`STRATA_SPLIT_MTP_BATCH=1` 在第二张卡上批量生成
+草稿 K/V。
+
+对照使用配对的冷提示，前缀复用为零。每组的基线和优化配置均返回预期答案。
+
+| 提示 token 数 | 基线 prefill（tok/s） | 优化后 prefill（tok/s） | 提升 |
+| ---: | ---: | ---: | ---: |
+| 7,617 | 1,285.1 | 1,346.6 | 4.8% |
+| 58,358 | 2,076.6 | 2,235.9 | 7.7% |
+
+优化配置单独通过了 261,183 token 的冷提示测试，prefill 为 2,470.8 tok/s，并返回
+预期答案。在约 16K 的 Flash 提示上，试用 35B 的 `--prefill-pipe 1536` 后，
+prefill 从 1,489.7 降到 1,032.3 tok/s。Flash 配置使用自动 prefill 大小。
+`--expert-profile-save` 将工作负载的专家命中数据写入独立文件，便于继续使用
+启动时的专家配置做对照。

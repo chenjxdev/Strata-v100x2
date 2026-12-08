@@ -477,3 +477,26 @@ clock measured 0.37–0.53 ms less per verify window. The robust result is remov
 of the excess blocks and 7–10% less whole-expert time in the isolated comparison.
 The model, context, KV format and size, sampling, routing and drafting settings
 were not changed.
+
+## Dual V100 Flash prefill at 256K
+
+The [GPU 1 + 2 profile](../configs/strata-nvfp4-gptq-2gpu-12.json) runs the
+Qwen3.8 Flash Next NVFP4 GPTQ model with a 262144-token context, layer split at
+24, and INT8 KV with 49152 resident tokens. On CUDA sm_70,
+`STRATA_SELECT_SIMT=1` selects the SIMT QSA scorer and
+`STRATA_SPLIT_MTP_BATCH=1` batches draft K/V generation on the second GPU.
+
+Paired cold prompts used zero prefix reuse. Both configurations returned the
+expected answer on each pair.
+
+| Prompt tokens | Baseline prefill (tok/s) | Tuned prefill (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 7,617 | 1,285.1 | 1,346.6 | 4.8% |
+| 58,358 | 2,076.6 | 2,235.9 | 7.7% |
+
+A separate cold prompt of 261,183 tokens reached 2,470.8 tok/s and returned the
+expected answer. This run used the tuned profile only. A trial of the 35B
+`--prefill-pipe 1536` setting on the same Flash model reduced prefill from
+1,489.7 to 1,032.3 tok/s at about 16K. The Flash profile uses automatic prefill
+sizing. `--expert-profile-save` writes workload observations to a separate file,
+so the startup expert profile can still be used for controlled comparisons.
