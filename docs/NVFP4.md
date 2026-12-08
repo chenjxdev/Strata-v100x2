@@ -477,3 +477,50 @@ clock measured 0.37–0.53 ms less per verify window. The robust result is remov
 of the excess blocks and 7–10% less whole-expert time in the isolated comparison.
 The model, context, KV format and size, sampling, routing and drafting settings
 were not changed.
+
+## Dual V100 Flash prefill at 256K
+
+The [GPU 1 + 2 profile](../configs/strata-nvfp4-gptq-2gpu-12.json) runs the
+Qwen3.8 Flash Next NVFP4 GPTQ model with a 262144-token context, layer split at
+24, and INT8 KV with 49152 resident tokens. On CUDA sm_70,
+`STRATA_SELECT_SIMT=1` selects the SIMT QSA scorer and
+`STRATA_SPLIT_MTP_BATCH=1` batches draft K/V generation on the second GPU.
+
+The [dual-GPU launcher](../scripts/start-strata-nvfp4-gptq-2gpu12.sh) loads the
+bundled Flash control vector by default. It projects each layer's direction
+with scale 1.0 on layers 4–44. Send `"experimental_speed_projection": false`
+to disable it for a request or to reproduce the stock-model measurements below.
+
+Paired cold prompts used zero prefix reuse. Both configurations returned the
+expected answer on each pair.
+
+| Prompt tokens | Baseline prefill (tok/s) | Tuned prefill (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 7,617 | 1,285.1 | 1,346.6 | 4.8% |
+| 58,358 | 2,076.6 | 2,235.9 | 7.7% |
+
+A separate cold prompt of 261,183 tokens reached 2,470.8 tok/s and returned the
+expected answer. This run used the tuned profile only. A trial of the 35B
+`--prefill-pipe 1536` setting on the same Flash model reduced prefill from
+1,489.7 to 1,032.3 tok/s at about 16K. The Flash profile uses automatic prefill
+sizing. `--expert-profile-save` writes workload observations to a separate file,
+so the startup expert profile can still be used for controlled comparisons.
+
+### Volta NVFP4 down projection experiment
+
+An isolated grouped FP16 path used 128-value K tiles for Flash's
+`[2560, 640]` down projection. On one V100, eight real experts with synthetic
+activations matched dequantize + cuBLAS within 1.74e-7 relative RMS. The timing
+comparison includes activation quantization for W4A8.
+
+| Maximum rows per expert | Grouped FP16 (ms) | Serving W4A8 (ms) |
+| ---: | ---: | ---: |
+| 8 | 0.061 | 0.041 |
+| 16 | 0.062 | 0.047 |
+| 32 | 0.069 | 0.064 |
+| 64 | 0.081 | 0.111 |
+| 129 | 0.165 | 0.238 |
+
+The gain was limited to larger groups in this test. The profile uses W4A8.
+An engine implementation needs to carry the expert scales through the full MoE
+and measure the crossover with real routing distributions.
